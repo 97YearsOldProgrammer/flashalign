@@ -398,7 +398,9 @@ Drop a seed whose genome-wide reference occurrence is above
 from the pool handed to chaining; 0 disables the gate [200]. Unset, the gate is
 the voting cap
 .RB ( \-\-max\-vote\-occ ).
-A seed an empty vote tile kept passes the gate. Only this gate bounds the
+A seed an empty vote tile kept, or one
+.B \-e
+kept, passes the gate. Only this gate bounds the
 seeds chaining receives: with 0, repeats can cost several times the CPU and
 memory. The same value removes, before voting, every seed whose k-mer occurs in
 the read itself more than
@@ -425,11 +427,10 @@ between two seeds at or under it or a read end, keep the rarest seeds anyway,
 one per
 .I INT
 bases of the run and at most 128, except a seed that occurs more than 4095
-times, as minimap2's option of the same name does; 0 turns this off [0; 500
-under splice and splice:hq]. Every stage that applies the cap takes the kept
-seeds. Under the DNA presets it is off unless given: measured there, it
-brought back read ends the chain loses but added wrong records at mapping
-quality 30 and above, so it is kept off.
+times, as minimap2's option of the same name does; 0 turns this off [500; 0
+under asm5, asm10, asm20, ava\-ont and ava\-hifi]. Under splice and
+splice:hq every stage that applies the cap takes the kept seeds; under a DNA
+preset chaining takes them and voting does not.
 .TP
 .B \-v \fINUM1\fR[,\fINUM2\fR]
 Seeds per strand that vote, and query tiles per read [128,128]. The read is
