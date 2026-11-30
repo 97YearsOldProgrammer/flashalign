@@ -195,8 +195,8 @@ struct DnaContext {
   const RetainedSeedDensity* inversion_gate_seeds = nullptr;
   // The read's seeds re-admitted past the pool gate's N (seed/seed.h
   // mark_readmitted_seeds), one byte per forward read position, set by
-  // map_read when opts.occ_dist > 0, null otherwise. The vote and every pool
-  // gate admit them as rescued seeds (RetainedSeedRef::rescued).
+  // map_read when opts.occ_dist > 0, null otherwise. Every pool gate admits
+  // them as rescued seeds (RetainedSeedRef::rescued); the vote does not.
   const std::vector<std::uint8_t>* readmitted = nullptr;
   // Under LongReadSeedContext::vote_keep_ranked: each lane's ranked vote buckets
   // before the drain (ChainWindowPeakScratch::ranked_all) and both lanes' emitted

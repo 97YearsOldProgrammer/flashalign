@@ -491,8 +491,8 @@ AlignResult map_read(const DnaContext& base_dctx,
   if (!query_seed_pool.capture_posting_views(DnaQuerySeedStrand::Forward))
     return finish(std::move(out));
   // minimap2's seed selection under -e, at the pool gate's N, over the stream
-  // the filter left: the vote and every pool gate admit the re-admitted seeds
-  // as rescued ones.
+  // the filter left: every pool gate admits the re-admitted seeds as rescued
+  // ones; the vote, which draws its seeds under its own cap, does not.
   if (dctx.opts.occ_dist > 0) {
     mark_readmitted_seeds(*shared_fwd_syncmer_seeds, scratch.captured_fwd_views,
                           read_len, dctx.opts.k, dctx.opts.dna_pool_gate_occ,

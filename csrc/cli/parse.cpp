@@ -121,11 +121,12 @@ const std::vector<OptionSpec>& specs_table() {
          "drop a seed repeated in the read past the occurrence cap and FLOAT of its seeds; 0 to disable [0.01]"},
         // minimap2's -e, occ_dist: each streak of the read's seeds over the
         // occurrence cap re-admits its rarest, one per INT bases of the
-        // streak, through every occurrence gate (minimap2's mm_seed_select).
-        // Every preset; the splice presets install 500, the others 0.
+        // streak (minimap2's mm_seed_select), through every pool gate and,
+        // on the splice presets, the vote. Every preset; lr, lr:hq and the
+        // splice presets install 500, the others 0.
         {OptionId::OccDist, 'e', "", kInt, kStable, A,
          "INT", SEC_PLACEMENT,
-         "sample a seed over the occurrence cap every INT bp; 0 to disable [0; splice, splice:hq 500]"},
+         "sample a seed over the occurrence cap every INT bp; 0 to disable [500; experimental presets 0]"},
         // NUM1 is the Python Config.max_query_seeds; above 128 a DNA preset
         // keeps the 128-seed selection and fills it from the larger one
         // (seed/seed.h). NUM2 is the catalogue's tile grid; a lone NUM1 keeps

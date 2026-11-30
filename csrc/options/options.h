@@ -96,8 +96,10 @@ inline constexpr double kQueryOccFrac = 0.01;
 // of the read's seeds over the lane's N, between two seeds at most N or a read
 // end, re-admits its rarest seeds past N, one per occ_dist bases of the streak
 // and at most 128, a re-admitted seed over 4,095 dropped (seed/seed.h
-// seed_select). Every occurrence gate of the read admits the re-admitted
-// seeds. The splice presets install kOccDist; the DNA presets 0, which is off.
+// seed_select). On a splice preset every occurrence gate of the read admits
+// the re-admitted seeds; on a DNA preset the pool gates admit them and the
+// vote, which draws its seeds under its own cap, does not. lr, lr:hq and the
+// splice presets install kOccDist; the other DNA presets 0, which is off.
 inline constexpr int kOccDist = 500;
 
 // Every occurrence threshold of a lane is one number, N: the vote's seed
@@ -292,8 +294,8 @@ struct DnaLongOptions {
   // The within-read repeat filter's fraction (--q-occ-frac); 0 is off.
   // Every preset but the overlap ones installs kQueryOccFrac.
   double query_occ_frac = 0.0;
-  // minimap2's occ_dist (-e, kOccDist); 0 is off. The splice presets install
-  // kOccDist, the DNA presets 0.
+  // minimap2's occ_dist (-e, kOccDist); 0 is off. lr, lr:hq and the splice
+  // presets install kOccDist, the other DNA presets 0.
   int occ_dist = 0;
   // The vote's empty-tile rescue M (kDnaTileRescueOcc); 0 is none. DNA
   // presets install it; not settable.

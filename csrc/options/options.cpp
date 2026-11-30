@@ -273,6 +273,9 @@ static void set_dna_long_platform_fields(
     mapping.chain_mapq_chain_alt = read_row;
     mapping.vote_floor_capacity =
         read_row ? lr::kDnaChainMapqVoteFloorVoters : 0;
+    // lr and lr:hq only: minimap2's seed selection (-e), whose seeds the pool
+    // gates admit and the vote does not (options.h kOccDist).
+    mapping.occ_dist = read_row ? lr::kOccDist : 0;
     // HiFi only: the late inversion probe's local-chain gate
     // (dna/dna.h).
     mapping.inversion_probe_local_gate = profile.kind == DnaPresetKind::HiFi;

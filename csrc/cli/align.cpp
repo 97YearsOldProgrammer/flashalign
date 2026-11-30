@@ -788,9 +788,9 @@ std::string resolved_config_text(const AlignOptions& opt,
   if (!overlap)
     row("query_occ_frac", f2s(mapping.query_occ_frac),
         src(opt.q_occ_frac.has_value(), "builtin"));
-  // The seed selection's streak spacing (-e): on the splice presets, and on
-  // the others once -e is given.
-  if (is_rna || opt.occ_dist)
+  // The seed selection's streak spacing (-e): on lr, lr:hq and the splice
+  // presets, and on the others once -e is given.
+  if (!(assembly || overlap) || opt.occ_dist)
     row("occ_dist", i2s(mapping.occ_dist),
         src(opt.occ_dist.has_value(), "preset"));
 
