@@ -5,3 +5,5 @@ dist/
 __pycache__/
 *.so
 .venv/
+docs/paper/main.pdf
+docs/paper/preprint.pdf

@@ -15,7 +15,7 @@ FlashAlign aligns long genomic DNA reads, spliced RNA transcripts and assembled 
 
 For long genomic reads, FlashAlign runs around twice as fast as minimap2 in lower peak memory. It is more accurate on simulated long reads and produces alignments ready for downstream structural variant calling and genome analysis. For spliced long RNA reads, FlashAlign runs at the same or higher speed than minimap2 while improving mapping and junction accuracy. Full methods and evaluations appear in the [bioRxiv preprint](https://doi.org/10.64898/2026.11.28.769908).
 
-FlashAlign is designed for long sequences and does not map short reads. Short Illumina single-end and paired-end datasets belong to [minibwa](https://github.com/lh3/minibwa), [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) or [minimap2](https://github.com/lh3/minimap2).
+FlashAlign works directly on raw long-read runs without length filtering or read trimming. Short fragments present in a long-read DNA or RNA dataset are still aligned rather than refused. For dedicated short-read or paired-end libraries, use [minibwa](https://github.com/lh3/minibwa), [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) or [minimap2](https://github.com/lh3/minimap2).
 
 ## Installation
 
@@ -184,7 +184,7 @@ Load a FASTA reference or `.faix` file once with `flashalign.Aligner` or `flasha
 
 ## Limitations
 
-- FlashAlign maps long sequences only, so use minibwa, bwa-mem2 or minimap2 for short Illumina reads.
+- FlashAlign has no dedicated short-read or paired-end mode. Short fragments in a long-read DNA or RNA run are still aligned. Dedicated short-read libraries should use minibwa, bwa-mem2 or minimap2.
 - FlashAlign requires x86-64 CPUs with SSE4.1 or ARM64 CPUs with NEON, and provides no scalar build.
 - No single reference sequence may exceed 2,147,483,647 bp, although total reference length across contigs has no such limit.
 

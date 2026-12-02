@@ -1,6 +1,6 @@
 # FlashAlign: the paper
 
-Source of the FlashAlign preprint. `preprint.pdf` is the compiled paper; `make` rebuilds it
+Source of the FlashAlign preprint ([doi:10.64898/2026.11.28.769908](https://doi.org/10.64898/2026.11.28.769908)). `make` builds `main.pdf`
 from `main.tex` and `sections/` with the figures in `figures/`.
 
 **Figures.** Fig. 2 (mapping accuracy) is drawn by `scripts/make_fig2_mapq.py` from
@@ -13,4 +13,4 @@ drawn bars against the table.
 not part of this release, on the datasets named in the paper, with FlashAlign 0.5.1 and the
 peer versions stated in the text. The simulation protocols are described in the paper.
 
-**Citing.** Until the preprint is posted, cite the software: doi:10.5281/zenodo.22985251.
+**Citing.** Please cite the preprint ([doi:10.64898/2026.11.28.769908](https://doi.org/10.64898/2026.11.28.769908)), or for the software archive: [doi:10.5281/zenodo.22985251](https://doi.org/10.5281/zenodo.22985251).
