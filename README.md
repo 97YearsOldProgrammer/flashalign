@@ -1,380 +1,193 @@
 # FlashAlign
 
-Handle high-throughput long-read DNA and RNA data with flashalign.
+FlashAlign is a fast long-read DNA and spliced RNA aligner for PacBio and Oxford Nanopore sequencing.
 
 [![GitHub Downloads](https://img.shields.io/github/downloads/97YearsOldProgrammer/flashalign/total.svg?style=social&logo=github&label=Download)](https://github.com/97YearsOldProgrammer/flashalign/releases)
 [![Bioconda](https://img.shields.io/conda/vn/bioconda/flashalign.svg?label=bioconda)](https://anaconda.org/bioconda/flashalign)
 [![Bioconda downloads](https://img.shields.io/conda/dn/bioconda/flashalign.svg?label=bioconda%20downloads)](https://anaconda.org/bioconda/flashalign)
 [![PyPI](https://img.shields.io/pypi/v/flashalign.svg?style=flat)](https://pypi.org/project/flashalign/)
-[![License](https://img.shields.io/github/license/97YearsOldProgrammer/flashalign.svg)](LICENSE)
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-10.64898%2F2026.11.28.769908-b31b1b.svg)](https://doi.org/10.64898/2026.11.28.769908)
+[![License](https://img.shields.io/github/license/97YearsOldProgrammer/flashalign.svg)](https://github.com/97YearsOldProgrammer/flashalign/blob/main/LICENSE)
 
-## Getting started
+## Introduction
 
-```sh
-git clone https://github.com/97YearsOldProgrammer/flashalign.git
-cd flashalign
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target flashalign -j
-# long reads against a reference genome
-./build/flashalign align -a ref.fa reads.fq > aln.sam
-# create an index first and then map
-./build/flashalign index -x lr:hq ref.fa              # writes ref.fa.faix
-./build/flashalign align -a ref.fa.faix hifi.fq.gz > aln.sam
-# use presets
-./build/flashalign align -ax lr ref.fa ont.fq.gz > aln.sam                 # Oxford Nanopore genomic reads
-./build/flashalign align -ax lr:hq ref.fa hifi.fq.gz > aln.sam             # PacBio HiFi genomic reads
-./build/flashalign align -ax splice ref.fa cdna.fq.gz > aln.sam            # spliced long reads (strand unknown)
-./build/flashalign align -ax splice:hq -u f ref.fa isoseq.fq.gz > aln.sam  # PacBio Iso-Seq (transcript strand)
-./build/flashalign align -ax splice --junc-bed anno.bed ref.fa cdna.fq.gz > aln.sam  # use annotated junctions
-./build/flashalign index -x splice -k14 ref.fa ref.k14.faix                # noisy Nanopore direct RNA-seq: a k14 index,
-./build/flashalign align -ax splice -uf ref.k14.faix drna.fq.gz > aln.sam  #   then map on it
-./build/flashalign align -cx asm5 ref.fa asm.fa > aln.paf                  # assembly to assembly/ref alignment (experimental)
-./build/flashalign align -x ava-ont reads.fq reads.fq > ovlp.paf           # Nanopore read overlap (experimental)
-./build/flashalign align -x ava-hifi reads.fq reads.fq > ovlp.paf          # PacBio HiFi read overlap (experimental)
-# man page for detailed command line options
-man ./flashalign.1
-```
+FlashAlign aligns long genomic DNA reads, spliced RNA transcripts and assembled contigs against a reference genome, and finds overlaps between long reads. It supports PacBio HiFi, Oxford Nanopore and ultra-long Nanopore genomic reads, as well as PacBio Iso-Seq, Kinnex, Nanopore cDNA and Nanopore direct RNA data.
 
-## Users' guide
+For long genomic reads, FlashAlign runs around twice as fast as minimap2 in lower peak memory. It is more accurate on simulated long reads and produces alignments ready for downstream structural variant calling and genome analysis. For spliced long RNA reads, FlashAlign runs at the same or higher speed than minimap2 while improving mapping and junction accuracy. Full methods and evaluations appear in the [bioRxiv preprint](https://doi.org/10.64898/2026.11.28.769908).
 
-FlashAlign is a long-read aligner that maps DNA and mRNA sequences against a reference genome.
-Typical use cases include: (1) mapping Oxford Nanopore, PacBio HiFi and ultra-long genomic
-reads to a reference genome; (2) splice-aware alignment of PacBio Iso-Seq, Nanopore cDNA or
-Nanopore direct RNA reads against a reference genome; (3) assembly-to-reference alignment
-(experimental); (4) finding overlaps between long reads (experimental).
+FlashAlign is designed for long sequences and does not map short reads. Short Illumina single-end and paired-end datasets belong to [minibwa](https://github.com/lh3/minibwa), [bwa-mem2](https://github.com/bwa-mem2/bwa-mem2) or [minimap2](https://github.com/lh3/minimap2).
 
-Presets marked experimental work, but are not yet in their best-tuned form. For long genomic
-reads, FlashAlign is nearly twice as fast as the mainstream long-read mappers minimap2 and
-minibwa. It is more accurate on simulated long reads and produces biologically meaningful
-alignments ready for downstream analyses. For long spliced reads, FlashAlign is more accurate
-than minimap2, mapping more reads with fewer errors, at the same or a slightly higher speed.
-Detailed evaluations are available from the [preprint](docs/paper/preprint.pdf).
+## Installation
 
-### Installation
+FlashAlign requires an x86-64 CPU with SSE4.1 or an ARM64 CPU with NEON.
 
-For Linux x86-64, a precompiled binary is on the
-[release page](https://github.com/97YearsOldProgrammer/flashalign/releases). It runs on any
-x86-64 Linux with glibc 2.17 or newer and needs no installation:
+For Linux x86-64 with glibc 2.17 or newer, download the standalone binary from the [releases page](https://github.com/97YearsOldProgrammer/flashalign/releases). The archive contains `flashalign` and `flashalign.1`, which you can copy onto your `PATH` and `MANPATH`:
 
 ```sh
 curl -L https://github.com/97YearsOldProgrammer/flashalign/releases/download/v0.5.1/flashalign-0.5.1_x64-linux.tar.bz2 | tar -jxvf -
 ./flashalign-0.5.1_x64-linux/flashalign version
 ```
 
-FlashAlign is on [Bioconda](https://anaconda.org/bioconda/flashalign), for Linux and macOS on
-x86-64 and ARM:
+On Linux and macOS, install the command-line tool from [Bioconda](https://anaconda.org/bioconda/flashalign):
 
 ```sh
 conda install -c conda-forge -c bioconda flashalign
 ```
 
-The Python package (see the [Developers' guide](#developers-guide)) installs with pip. Prebuilt
-wheels cover Linux on x86-64 and ARM and macOS on Apple silicon, for Python 3.12 or newer:
+Install the Python library from [PyPI](https://pypi.org/project/flashalign/) on Python 3.12 or newer. Prebuilt wheels cover Linux (x86-64 and ARM64) and macOS (Apple silicon). The wheel provides the Python module only and does not install the `flashalign` command:
 
 ```sh
 pip install flashalign
 ```
 
-Otherwise, FlashAlign is built from source with CMake 3.18 or newer, a C and C++17 compiler and
-zlib 1.2.9 or newer:
+Building from source requires CMake 3.18 or newer, C and C++17 compilers, and zlib 1.2.9 or newer development files:
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target flashalign -j
-./build/flashalign version
 ```
 
-The result is one binary, `build/flashalign`. The same commands build on x86-64, where the
-alignment kernels use SSE4.1, and on ARM, where they go through the bundled sse2neon shim.
+This builds `build/flashalign` on both x86-64 and ARM64. Run `cmake --install build --prefix /usr/local` to install the binary, manual page and C++ library.
 
-### General usage
+## General usage
 
-Without options, `flashalign align` takes a reference and a read file, maps under the `lr`
-preset and writes approximate mappings in the PAF format. No base-level alignment is done, so
-there is no CIGAR and the coordinates are approximate:
+By default, `flashalign align` uses the `lr` preset and writes approximate mappings in PAF to standard output. Without base-level alignment, PAF records omit CIGAR strings and report approximate coordinates:
 
 ```sh
-flashalign align ref.fa reads.fq > approx-mapping.paf
+flashalign align ref.fa reads.fq > approx.paf
 ```
 
-You can ask for the CIGAR in the `cg` tag of PAF:
+Pass `-c` to compute base-level alignments and write CIGAR strings in the PAF `cg` tag, or `-a` to output SAM:
 
 ```sh
 flashalign align -c ref.fa reads.fq > aln.paf
-```
-
-or for base-level alignments in the SAM format:
-
-```sh
 flashalign align -a ref.fa reads.fq > aln.sam
 ```
 
-Reads may be FASTA or FASTQ, plain, gzip'd or bgzip'd, or unaligned BAM, and several read files may follow the
-reference. Large gzip, bgzip and BAM inputs decode on threads borrowed from `-t`.
-
-A FASTA reference is indexed in memory on every run. To index it once, write the index with
-`flashalign index` and give the index in place of the reference:
+Passing a FASTA reference builds an index in memory each time. To reuse the index across jobs, write a `.faix` file once with `flashalign index`, optionally adding an output path:
 
 ```sh
-flashalign index -x lr:hq ref.fa                     # indexing; writes ref.fa.faix
-flashalign align -a ref.fa.faix reads.fq > aln.sam   # alignment
+flashalign index -x lr:hq ref.fa                     # writes ref.fa.faix
+flashalign align -a ref.fa.faix reads.fq > aln.sam
 ```
 
-The index records the preset it was built with, and `align` maps under that preset unless `-x`
-is given. The index owns the seeding: `-k`, `-s` and `-I` are indexing options and can't be
-changed during mapping, and an explicit `-x` at mapping time keeps the index's own `-k` and
-`-s`.
+The `.faix` file stores the preset used to build it. `flashalign align` maps under that preset unless `-x` overrides it. Seeding and splitting options (`-k`, `-s` and `-I`) are fixed when indexing and cannot change at alignment time.
 
-### Use cases
+By default, `flashalign align` uses all hardware threads minus two (`all-2`), leaving two cores for input and output. `flashalign index` uses all available threads. Pass `-t INT` on shared cluster nodes to cap CPU usage. Large gzip, BGZF and BAM inputs decompress in parallel within the `-t` budget.
 
-FlashAlign is tuned to a read type with a preset, `-x`, which sets several options at the
-same time. The default is `lr`.
+## Use cases
 
-#### Map long genomic reads
+Choose a preset with `-x` to configure seeding, chaining and alignment for your data. Any option placed after `-x` overrides the preset setting. When `-x` is omitted and no `.faix` preset is present, `lr` is used.
+
+| Data type or task | Preset | Typical command |
+|---|---|---|
+| PacBio HiFi genomic reads | `lr:hq` | `flashalign align -ax lr:hq ref.fa hifi.fq.gz > aln.sam` |
+| Oxford Nanopore genomic reads | `lr` | `flashalign align -ax lr ref.fa ont.fq.gz > aln.sam` |
+| Ultra-long Nanopore genomic reads | `lr` | `flashalign align -ax lr ref.fa ul.fq.gz > aln.sam` |
+| PacBio Iso-Seq and Kinnex RNA | `splice:hq` | `flashalign align -ax splice:hq -u f ref.fa isoseq.fq.gz > aln.sam` |
+| Oxford Nanopore cDNA reads | `splice` | `flashalign align -ax splice ref.fa cdna.fq.gz > aln.sam` |
+| Oxford Nanopore direct RNA | `splice` (`-k 14`) | `flashalign index -x splice -k 14 ref.fa ref.k14.faix && flashalign align -ax splice -u f ref.k14.faix drna.fq.gz > aln.sam` |
+| Spliced RNA with gene annotation | `splice` / `splice:hq` | `flashalign align -ax splice --junc-bed anno.bed ref.fa cdna.fq.gz > aln.sam` |
+| Assembly-to-reference alignment | `asm5` | `flashalign align -cx asm5 ref.fa asm.fa > aln.paf` |
+| Long-read all-vs-all overlap | `ava-ont`, `ava-hifi` | `flashalign align -x ava-ont reads.fq reads.fq > ovlp.paf` |
+
+### Genomic DNA reads
+
+FlashAlign was developed for modern R10-era Nanopore and HiFi sequencing, so `lr` targets Oxford Nanopore genomic reads while `lr:hq` targets the higher accuracy of PacBio HiFi reads (<1% error, corresponding to minimap2's `map-hifi`). Build separate `.faix` files for `lr` and `lr:hq`, because the two presets index different seed parameters.
+
+Use the same `lr` preset and index for ultra-long Nanopore reads without extra bandwidth or gap flags. Both genomic presets accept multiple FASTA, FASTQ or BAM files in one command.
+
+### Spliced RNA reads
+
+Use `splice:hq` for accurate full-length transcripts from PacBio Iso-Seq or Kinnex libraries. Add `-u f` when reads already match the forward transcript strand, limiting splice search to that strand.
+
+Use `splice` for Nanopore PCR-cDNA or unstranded cDNA reads. Its default `-u b` checks both strands to infer transcript orientation and records the result in the `ts` tag. Both `splice` and `splice:hq` build the same seed index, so one `.faix` file serves either preset when `-x` is passed to `align`.
+
+For Nanopore direct RNA reads, build a `splice` index with `-k 14` and map with `-u f`. Shorter seeds recover more splice junctions in noisy direct RNA reads, especially across short first and last exons. Raise `-G NUM` when target genes contain unusually long introns.
+
+Pass `--junc-bed FILE` with `splice` or `splice:hq` to favor known splice donors and acceptors during base-level alignment. Convert GTF or GFF3 files to 12-column BED with `paftools.js gff2bed anno.gtf > anno.bed`, or provide 6-column intron BED with strand.
+
+### Assembly-to-reference alignment
+
+Use `asm5` for intra-species assemblies within about 0.1% sequence divergence, or switch scoring to `asm10` (~1%) or `asm20` (several percent) for more diverged genomes. All three presets share one seed index and can also map against an existing `.faix` index; add `-c`, `--cs` or `-a` when CIGAR strings are needed.
+
+### Long-read overlap
+
+Use `ava-ont` for Nanopore all-vs-all read overlaps and `ava-hifi` for HiFi read overlaps. Overlap presets require unique read names, refuse `-a` and `-c`, and print each pair once unless `--dual=yes` is given. Large read sets mapped repeatedly can be indexed first with `flashalign index -x ava-ont reads.fq reads.faix`, adding `-I` when memory is tight.
+
+## Input and output
+
+Query inputs may be plain, gzip or BGZF FASTA or FASTQ files, or BAM given as a regular file. Several query files may follow the reference. `-` reads FASTA or FASTQ from standard input on a single-part index, while SAM text and CRAM inputs are refused.
+
+When reading BAM and writing SAM, FlashAlign preserves each read's tags and merges input `@RG` and `@PG` header lines. Hard-clipped supplementary records omit full-read per-base tags such as `MM` and `ML`, so carried tags never disagree with a clipped sequence. For FASTA or FASTQ inputs, pass `-R '@RG\tID:id\tSM:sample'` to add a read group or `-y` to copy header comments.
+
+`-o FILE` writes alignments to a file instead of standard output. For sorted BAM, emit SAM with `-a` and pipe to `samtools`. Add `--eqx -Y` to write `=`/`X` CIGAR operators and soft-clip supplementary records, keeping `MM`/`ML` methylation tags on split reads and satisfying PacBio tools:
 
 ```sh
-flashalign align -ax lr ref.fa ont.fq.gz > aln.sam       # Oxford Nanopore reads
-flashalign align -ax lr:hq ref.fa hifi.fq.gz > aln.sam   # PacBio HiFi reads
+flashalign align -ax lr:hq ref.fa hifi.fq.gz | samtools sort -o aln.bam
+flashalign align -ax lr:hq --eqx -Y ref.fa reads.bam | samtools sort -o aln.bam
 ```
 
-`lr` is for Oxford Nanopore reads of any chemistry, from ~10% error to the ~99%-accurate v14
-reads that minimap2 maps with `lr:hq`. `lr:hq` is for PacBio HiFi reads; its scoring is
-minimap2's `map-hifi`, so it is not minimap2's `lr:hq`. The two differ in seeding (`-s9` and
-`-s5`) and in scoring.
+Unmapped reads appear in SAM unless `--sam-hit-only` is set, and in PAF only with `--paf-no-hit`. Secondary alignments are omitted unless `--secondary=yes` is given. `--cs` and `--MD` add difference tags, and indels are left-aligned in repeats. PAF columns and SAM/PAF tags are listed under [OUTPUT FORMAT](https://97yearsoldprogrammer.github.io/flashalign/#OUTPUT_FORMAT) in the manual.
 
-#### Map long mRNA/cDNA reads
+Compared with minimap2, FlashAlign defaults to `--secondary=no`, adds `md` and `XA`, and omits `dv`, `rl` and `zd`. Furthermore, `cm` counts syncmer anchors, `s2` reports the secondary score weighed for mapping quality, and PAF without `-c` writes `AS`.
 
-```sh
-flashalign align -ax splice ref.fa cdna.fq.gz > aln.sam            # Nanopore cDNA
-flashalign index -x splice -k 14 ref.fa ref.k14.faix               # Nanopore direct RNA: a k14 index
-flashalign align -ax splice -u f ref.k14.faix drna.fq.gz > aln.sam
-flashalign align -ax splice:hq -u f ref.fa isoseq.fq.gz > aln.sam  # PacBio Iso-Seq
-```
+## Multi-part index
 
-`-u b`, the default, looks for splice sites on both strands; `-u f` looks on the transcript
-strand only, for reads already on that strand, such as direct RNA and Iso-Seq. For noisy
-Nanopore direct RNA, an index built with `-k 14` finds more junctions, short first and last
-exons above all. `splice:hq` differs from `splice` in scoring, in the vote's diagonal bin (48
-against 64), in the vote spacing (one seed per 16 query bases against 8, at least 128 per
-strand; `--vote-spacing` sets it) and in the MAPQ coverage threshold (0.70 against 0.55); both
-take minimap2's query gap, 2000 (`-g`).
-
-FlashAlign can take annotated junctions and prefer them during base alignment:
-
-```sh
-paftools.js gff2bed anno.gtf > anno.bed
-flashalign align -ax splice --junc-bed anno.bed ref.fa cdna.fq.gz > aln.sam
-```
-
-`--junc-bed` takes gene annotations in the 12-column BED format, which `paftools.js gff2bed`
-converts from GTF or GFF3, or intron positions in 6-column BED with the strand column. A splice
-donor or acceptor found in the annotation gets a score bonus, `--junc-bonus` (9 by default).
-
-#### Align an assembly to a reference (experimental)
-
-```sh
-flashalign align -cx asm5 ref.fa asm.fa > aln.paf    # assembly to assembly/ref alignment
-```
-
-`asm5`, `asm10` and `asm20` are for an average divergence of about 0.1%, 1% and several percent,
-with minimap2's scoring for its presets of the same names.
-
-#### Find overlaps between long reads (experimental)
-
-```sh
-flashalign align -x ava-ont  reads.fq reads.fq > ovlp.paf    # Oxford Nanopore read overlap
-flashalign align -x ava-hifi reads.fq reads.fq > ovlp.paf    # PacBio HiFi read overlap
-```
-
-The output is PAF without CIGAR, each overlap once, from the shorter read (`--dual=yes` prints it
-from both reads); `-a` and `-c` are refused. Read names must be unique.
-`ava-ont` seeds with `-k17 -s9` and `ava-hifi` with `-k21 -s5`; a read set mapped more than once is
-indexed once with `flashalign index -x ava-ont reads.fq reads.faix`, in parts with `-I` for a large
-set ([Multi-part index](#multi-part-index)). The Python module has no overlap presets.
-
-### Output
-
-PAF is the default and `-a` writes SAM. `-o FILE` outputs alignments to `FILE` [stdout],
-whatever its name. For sorted BAM, pipe SAM to samtools:
-
-```sh
-flashalign align -a -x lr:hq ref.fa hifi.fq.gz | samtools sort -o aln.bam
-```
-
-Unmapped reads are written to SAM unless `--sam-hit-only` is given, and to PAF only with
-`--paf-no-hit`. Secondary alignments are written only with `--secondary=yes`. `--cs`, `--MD` and
-`--eqx` add the `cs` tag, the `MD` tag and `=`/`X` CIGAR operators. Indels sit at the leftmost position of a repeat, as in
-minimap2. The PAF columns, the tags and the `cs` operations are listed under [OUTPUT FORMAT](https://97yearsoldprogrammer.github.io/flashalign/#OUTPUT_FORMAT) in the manual.
-
-### Advanced features
-
-#### The resolved configuration
-
-`--show-config` prints every resolved option with the source of its value, then exits without
-loading the reads or the reference bases; given a single-part index under a DNA or splice preset,
-it also loads the index, without its bases, to print the resolved seed occurrence cap:
-
-```sh
-flashalign align -x lr:hq --show-config
-flashalign align --show-config ref.fa.faix
-```
-
-#### Multi-part index
-
-`-I` caps the reference bases loaded into memory for indexing. A reference longer than that is
-indexed in parts of whole contigs, and `align` maps the reads against one part at a time,
-reading them once per part:
+`-I NUM` caps the reference bases stored in each index part. Larger genomes split across whole contigs into a multi-part `.faix` file, and `align` maps the reads against one part at a time:
 
 ```sh
 flashalign index -I 4G ref.fa
 flashalign align -a ref.fa.faix reads.fq > aln.sam
 ```
 
-Mapping quality is incorrect given a multi-part index.
+Because parts are mapped independently, a read may receive a primary record in multiple parts and mapping quality is uncalibrated. Standard input (`-`) is refused with `-I` and multi-part indexes.
 
-#### The cs optional tag
+## Algorithm overview
 
-The `cs` SAM/PAF tag encodes bases at mismatches and INDELs. Like CIGAR, `cs` consists of a
-series of operations. Each leading character specifies the operation; the following sequence is
-the one involved in the operation.
+Minimap2 runs two-pass chaining across all seed hits, using a first pass to filter out noisy anchors and a second pass to refine the chains. FlashAlign instead locates each read with a *vote*, a sparse seed sample across the read, before running one exact chaining pass on genomic reads.
 
-The `cs` tag is enabled by the command line option `--cs`, which implies `-c`. The following
-alignment, for example:
+1. **Index closed syncmers.** Extract *closed syncmers*, *k*-mers whose smallest *s*-mer sits at either end, and index their reference positions in a hash table.
 
-```txt
-CGATCGATAAATAGAGTAG---GAATAGCA
-||||||   ||||||||||   |||| |||
-CGATCG---AATAGAGTAGGTCGAATtGCA
-```
+2. **Vote across diagonal bins.** Each sampled query seed adds support to the *diagonal bins*, fixed-width intervals of reference-minus-query offset, of its hits.
 
-is represented as `:6-ata:10+gtc:4*at:3`, where `:[0-9]+` represents an identical block, `-ata`
-represents a deletion, `+gtc` an insertion and `*at` indicates reference base `a` is substituted
-with a query base `t`. It is similar to the `MD` SAM tag but is standalone and easier to parse.
+3. **Select peaks and candidates.** Supported bins after neighbor folding become *peaks*, summarized by median diagonal. Top peaks not overshadowed on the same query region become *candidates*, the loci kept for chaining.
 
-If `--cs=long` is used, the `cs` string also contains identical sequences in the alignment. The
-above example will become `=CGATCG-ata=AATAGAGTAG+gtc=GAAT*at=GCA`. The long form of `cs`
-encodes both reference and query sequences in one string. Under a splice preset the `cs` tag
-also encodes intron positions and splicing signals with the `~` operation (see
-[OUTPUT FORMAT](https://97yearsoldprogrammer.github.io/flashalign/#OUTPUT_FORMAT) in the manual).
+4. **Chain runs locally.** Binary search fetches syncmer hits in each candidate's span and merges overlapping same-diagonal anchors into *runs*, maximal exact matches on one diagonal. Genomic reads chain runs in one exact pass, linearly or through a 2-d tree in repeats. Spliced presets group peaks into exon loci before intron-aware chaining, and assembly presets chain twice.
 
-#### Working with the PAF format
+5. **Select mappings and align bases.** Following minimap2, chains are classified into primary, supplementary and secondary mappings (incorporating vote support into mapping quality), and with `-a` or `-c` intervals between anchors and at read ends are aligned by SIMD dynamic programming with Z-drop after an ungapped check on same-diagonal intervals.
 
-FlashAlign writes minimap2's PAF: the same 12 columns and the same tag names. The
-[`paftools.js`](https://github.com/lh3/minimap2/tree/master/misc) script that comes with
-minimap2 therefore reads FlashAlign's PAF and SAM as it reads minimap2's; the commands that
-need a CIGAR need `-c` (or `-a`) output.
+## Getting help
 
-### Algorithm overview
+The [online manual](https://97yearsoldprogrammer.github.io/flashalign/) documents every command-line option, preset, output tag and exit code. It renders [`flashalign.1`](https://github.com/97YearsOldProgrammer/flashalign/blob/main/flashalign.1), which can also be read locally with `man ./flashalign.1`. Run `flashalign align --help` or `flashalign index --help` to list common options. Run `flashalign version` to print the installed release, or pass `--stats` to `align` for a run summary. Report bugs and ask questions on the [GitHub issue page](https://github.com/97YearsOldProgrammer/flashalign/issues).
 
-In the following, FlashAlign command line options have a dash ahead and are highlighted in bold,
-with their defaults under the `lr` preset in brackets. The description may help to tune
-FlashAlign parameters.
+## Citing FlashAlign
 
-Minimap2 chains a read's anchors colinearly, treating every anchor alike, and other aligners
-weight their seeds. FlashAlign instead samples the read's seeds and compresses them into votes for
-approximate diagonals; the vote peaks are the candidate placements. Each candidate is then
-decompressed in one pass of exact chaining over all of its anchors, organised by a tree, where
-minimap2 chains twice, its second pass with a range-maximum query (RMQ).
+Please cite the preprint when using FlashAlign in published work:
 
-1. Read **-I** [=*no split*] reference bases, extract (**-k**,**-s**)-closed syncmers
-   [=*21*,*9*] and index them. A closed syncmer is a k-mer whose minimal s-mer sits at one of its
-   two ends, so about 2/(k-s+1) of the k-mers are seeds.
+> Chen, G. and Korf, I. (2026). FlashAlign: Faster Long-Read Alignment with Better Chaining. *bioRxiv*, [doi:10.64898/2026.11.28.769908](https://doi.org/10.64898/2026.11.28.769908).
 
-2. Hold up to **-K** [=*500M*] query bases in memory from read to written; the mapping threads
-   take reads from all that is held. For each query sequence, do step 3 through 9. Output bytes
-   and order do not depend on **-K**.
-
-3. Look up the syncmers of the query in the index to find the seeds, and ignore, when voting and
-   chaining, a seed whose reference occurrence is above **--max-vote-occ** [=*200*; unset, the
-   larger of 200 and the occurrence of the top 1.81e-4 fraction of the most frequent seeds]. As
-   minimap2 does, drop a seed whose k-mer occurs in the read itself more often than that cap and
-   in more than **--q-occ-frac** [=*0.01*] of the read's seeds. A vote tile whose seeds are all
-   above the cap still votes with its rarest seed of at most 4095 occurrences.
-
-4. Sample the seeds and vote. Under a DNA preset the read is cut into **-v** [=*128*] equal tiles
-   per strand, so the voters are scattered over the read, and each tile votes with one of its
-   seeds for a diagonal bin **-W** [=*64*] reference bases wide, widened to L/128 for a read of
-   length L, at most **--dw-max** [=*2048*]; a bin with at least **--min-support** [=*3*] votes is
-   a vote peak. The splice presets vote with equally spaced seeds instead, one per
-   **--vote-spacing** [=*8*] query bases, at least 128 per strand.
-
-5. Admit the vote peaks to the catalogue as candidates: keep every peak whose vote is at least
-   **--vote-ratio** [=*0.25*] of the best peak's, at most **--max-cands** [=*16*] per strand. A
-   candidate's seed support over the read is counted on the second value of **-v** [=*128*]
-   equal query tiles.
-
-6. Under a DNA preset, chain the candidates of each contig and strand once, over the whole read:
-   every anchor of the candidates' windows enters one exact chaining pass, the anchors collapsed
-   into gap-free diagonal runs whose best predecessors are found exactly, through a k-d tree over
-   the runs when the pool is large. The chain links anchors within the band of the second value of **-r**
-   [=*500,20000*], across at most that band or **-g** [=*5000*] where that is larger, and a chain
-   scoring below **-m** [=*40*] is discarded. Under a splice preset the fine chain takes introns
-   up to **-G** [=*200k*] and query gaps up to **-g** [=*2000*].
-
-7. Choose the owner chains as minimap2's `mm_set_parent` does: taking the chains best score
-   first, attach each to the first owner whose query span overlaps its own by more than half of
-   the shorter, or else make it a new owner; the owners become the primary and supplementary
-   records. Keep as secondary alignments the chains attached to an owner that score at least
-   **-p** [=*0.8*] times the owner's score, or within 2k of it, at most **-N** [=*5*] per read.
-
-8. Without **-a** or **-c**, write each record from its owner chain's anchors: there is no
-   base-level alignment, so the coordinates are approximate. With **-a** or **-c**, align base by
-   base: close the gaps between anchors within the second value of **-r**, extend toward the read
-   ends within its first value [=*500*] and stop where there are no seeds within **-g**
-   [=*5000*]. Truncate where the running score drops too quickly, the Z-drop **-z** [=*800,200*]
-   in the gap fills and *400,200* in the read-end extensions, which use `lr`'s own scoring row; a
-   drop above the second value is tested for a small inversion, and an alignment needs a peak DP
-   score of at least **-S** [=*80*].
-
-9. Estimate the mapping quality against the best rival chain (the `s2` tag), a rival scoring under
-   **-m** being weighed as scoring **-m**, and write PAF or SAM. Secondary alignments are written
-   only with **--secondary**=*yes* [=*no*], at mapping quality 0; **-y** copies the FASTA/Q
-   comments of each read to its records.
-
-### Getting help
-
-The [manual page](https://97yearsoldprogrammer.github.io/flashalign/) describes every option, the
-output format and the exit status; it is the HTML form of [`flashalign.1`](flashalign.1)
-(`man ./flashalign.1`). `flashalign align --help` and `flashalign index --help`
-list the common options. Bugs and questions go to the
-[issue page](https://github.com/97YearsOldProgrammer/flashalign/issues).
-
-### Citing FlashAlign
-
-The manuscript is not yet on a preprint server. Until then, please cite the software:
-[doi:10.5281/zenodo.22985251](https://doi.org/10.5281/zenodo.22985251).
-The preprint is in [`docs/paper/preprint.pdf`](docs/paper/preprint.pdf); the bioRxiv DOI will replace this link.
+To cite the software archive, use Zenodo: [doi:10.5281/zenodo.22985251](https://doi.org/10.5281/zenodo.22985251).
 
 ## Developers' guide
 
-FlashAlign is also a C++ library, with its public headers in
-[`include/flashalign/`](include/flashalign/), and a Python package, `flashalign`, that drives
-the same library:
+FlashAlign builds a shared C++17 library alongside the command-line executable. Public headers live in [`include/flashalign/`](https://github.com/97YearsOldProgrammer/flashalign/tree/main/include/flashalign). Running `cmake --install` exports the `FlashAlign::flashalign` target for `find_package(FlashAlign)`.
+
+The Python package `flashalign` wraps the same library for CPython 3.12 or newer and does not install the `flashalign` executable:
 
 ```sh
-python -m pip install .
+pip install flashalign
 python demo.py ref.fa reads.fq
 ```
 
-The package needs CPython 3.12 or newer and installs no `flashalign` command.
-[`demo.py`](demo.py) shows typical use; `help(flashalign.Aligner)` and
-[`python/flashalign/_flashalign.pyi`](python/flashalign/_flashalign.pyi) document the API.
+Load a FASTA reference or `.faix` file once with `flashalign.Aligner` or `flashalign.Index`, then map sequences with `Aligner.map`. `flashalign.fastx_read` streams plain or compressed FASTA and FASTQ records. [`demo.py`](https://github.com/97YearsOldProgrammer/flashalign/blob/main/demo.py) shows a complete script. Full API signatures and docstrings appear in `help(flashalign.Aligner)` and [`python/flashalign/_flashalign.pyi`](https://github.com/97YearsOldProgrammer/flashalign/blob/main/python/flashalign/_flashalign.pyi). Both APIs support the genomic, spliced and assembly presets, and refuse `ava-ont` and `ava-hifi`.
 
 ## Limitations
 
-- Built for long reads: a read has to carry enough anchors to be collapsed into one or more
-  diagonals. Short reads with enough anchors also work, but without a speed advantage over
-  minimap2.
-- FlashAlign requires SSE4.1 instructions on x86 CPUs or NEON on ARM CPUs. A build without
-  them is not provided.
-- The assembly and overlap presets are experimental.
-- On HiFi reads FlashAlign splits inversion breakpoints less often than minimap2 and calls fewer
-  inversions; the Z-drop split is being reworked.
-- BAM stores at most 65535 CIGAR operations per record, which an ultra-long read can exceed.
-  FlashAlign has no `-L`: it writes the full CIGAR in SAM, and samtools moves a longer CIGAR to
-  the `CG:B,I` tag when it converts the SAM to BAM.
+- FlashAlign maps long sequences only, so use minibwa, bwa-mem2 or minimap2 for short Illumina reads.
+- FlashAlign requires x86-64 CPUs with SSE4.1 or ARM64 CPUs with NEON, and provides no scalar build.
+- No single reference sequence may exceed 2,147,483,647 bp, although total reference length across contigs has no such limit.
 
 ## License
 
-FlashAlign is released under the MIT License; see [`LICENSE`](LICENSE).
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) covers the third-party code.
+FlashAlign is released under the MIT License in [`LICENSE`](https://github.com/97YearsOldProgrammer/flashalign/blob/main/LICENSE). Third-party notices are in [`THIRD_PARTY_NOTICES.md`](https://github.com/97YearsOldProgrammer/flashalign/blob/main/THIRD_PARTY_NOTICES.md).
