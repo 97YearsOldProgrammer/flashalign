@@ -860,7 +860,7 @@ std::string resolved_config_text(const AlignOptions& opt,
     row("rna_rival.min_diff", i2s(rna->rival_min_diff),
         src(opt.rna_rival_min_diff.has_value(), "builtin"));
     // Fixed thresholds are printed too, tagged [fixed]: the co-primary floor,
-    // then the query a second-pass placement must explain.
+    // then the query a leftover interval or a locus past the catalogue's cut must hold.
     row("rna_rival.chim_score",
         i2s(fa::cpu::lr::rna::kRnaCoprimaryMinChainScore), "fixed");
     row("rna_rival.chim_anch", i2s(fa::cpu::lr::rna::kRnaCoprimaryMinAnchors),

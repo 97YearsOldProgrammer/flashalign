@@ -1612,18 +1612,16 @@ std::vector<CoarseLocus> select_coarse_loci(
 } // namespace fa
 
 /**** query_partition ****/
-// The re-vote's posting budget, scratch and stats (the re-vote itself, which the second
-// coarse pass runs over the whole read, is in vote.cpp's second_pass section), the
-// unexplained pieces of a read, the leftover harvest over the query no printed record
-// covers, and the segment geometry the shadow rule and the pieces read.
+// The leftover harvest's posting budget, the unexplained pieces of a read, the leftover
+// harvest over the query no printed record covers, and the segment geometry the shadow
+// rule and the pieces read.
 
 namespace fa {
 namespace cpu {
 namespace lr {
 namespace rna {
 
-// Posting budget per read of the re-vote and the leftover harvest: past it they decline
-// the read.
+// Posting budget per read of the leftover harvest: past it the read gets no leftover pass.
 inline constexpr std::int64_t kRnaExplainMaxPostings = 65536;
 
 // The geometry every colinearity decision reads.
@@ -1639,30 +1637,6 @@ struct RnaSegmentGeometry {
 // descriptions of one segment, never competing (not a rival or a demoted vote).
 bool rna_same_place(const RnaSegmentGeometry& a, const RnaSegmentGeometry& b,
                     int max_intron) noexcept;
-
-// Caller-owned reusable buffers: cleared per call, never shrunk.
-struct RnaExplainScratch {
-  // The re-vote's own capture area (the two strand logs and bin counters the
-  // fused capture's drain reads; its view/selection members stay empty).
-  placement::FusedCaptureScratch revote_capture;
-};
-
-// The re-vote's own accounting: how many extracted seeds were re-voted, how
-// many postings they hold, and whether that exceeded kRnaExplainMaxPostings
-// (in which case nothing at all was voted and both counters are 0).
-struct RnaRevoteStats {
-  int seeds_revoted = 0;
-  std::int64_t postings = 0;
-  bool over_budget = false;
-  // Records logged per strand, read off the logs. `postings_inspected` counts postings
-  // that reached the strand test, the same for both strands since each posting is
-  // tested for both.
-  std::int64_t emitted_forward = 0;
-  std::int64_t emitted_reverse = 0;
-  std::int64_t postings_inspected = 0;
-  std::int64_t rejected_forward = 0;
-  std::int64_t rejected_reverse = 0;
-};
 
 // The leftover's intervals: every forward-frame interval of at least `min_bp` that
 // neither `primary_segments` nor `explained` covers, the clips outside their joint hull
@@ -1684,13 +1658,12 @@ struct RnaLeftoverPool {
   CandidatePool pool;
 };
 
-// The leftover harvest: rna_revote_intervals's walk over `intervals` (every extracted
-// seed whose k-mer lies inside one, under the vote's occurrence gate, each posting in the
-// lane its orientation bit allows), each posting an anchor in its lane's frame instead of
-// a vote. The anchors are pooled per contig and lane in reference, then query order,
-// duplicates removed. Over kRnaExplainMaxPostings postings nothing is pooled and false is
-// returned. A seed marked in `readmitted` (by forward read position, or null) passes the
-// occurrence gate.
+// The leftover harvest: every extracted seed whose k-mer lies inside one of `intervals`,
+// under the vote's occurrence gate, each posting an anchor in the lane its orientation
+// bit allows, in that lane's frame. The anchors are pooled per contig and lane in
+// reference, then query order, duplicates removed. Over kRnaExplainMaxPostings postings
+// nothing is pooled and false is returned. A seed marked in `readmitted` (by forward
+// read position, or null) passes the occurrence gate.
 bool rna_leftover_pools(const LongReadSeedContext& seed_ctx,
                         const std::vector<QuerySeed>& forward_seeds,
                         const std::vector<KmerPostingView>& views,
@@ -1715,8 +1688,6 @@ namespace rna {
 struct WorkerScratch {
   placement::FusedCaptureScratch capture;
   placement::CoarseLocusScratch coarse;
-  // The re-vote's capture.
-  RnaExplainScratch explain;
   // Per-read posting memo shared by both strands (the reverse projection keeps canonical
   // keys and indexes it through n-1-j). Scoped to a read by new_read()'s generation bump:
   // the stream identity check cannot tell two reads apart when the allocator recycles a
@@ -2235,7 +2206,8 @@ inline constexpr int kRnaCoprimaryMinQueryBases = 50;
 bool rna_coprimary_admitted(int chain_score, int chain_anchors,
                             int uncovered_query_bases) noexcept;
 
-// The query a second-pass placement or rival must explain. Fixed, not tunable.
+// The query bases a leftover interval, or a locus kept past the catalogue's cut, must
+// hold. Fixed, not tunable.
 inline constexpr int kRnaChimeraMinQueryBases = 100;
 
 // Step 3: the realization queue's total order: chain score, then anchor count, then
@@ -2484,8 +2456,8 @@ struct ReadFacts {
   Rank1HarvestOptions harvest_options;
 };
 
-// The catalogue and the read's record, mutated across the stages: the second pass
-// replaces peaks and loci, so readers take them from here at call time.
+// The catalogue and the read's record, mutated across the stages: Stage 4 drops refused
+// entries from loci, so readers take them from here at call time.
 struct ReadState {
   explicit ReadState(Result& out) : out(out) {}
   ReadState(const ReadState&) = delete;
@@ -2494,7 +2466,6 @@ struct ReadState {
   Result& out;
   std::vector<placement::CoarseDiagonalPeak> peaks;
   std::vector<placement::CoarseLocus> loci;
-  int coarse_pass = 1;
   std::int64_t catalogue_rank1_score = 0;
   std::int64_t catalogue_rank2_score = 0;
 };
@@ -2514,7 +2485,6 @@ struct AttemptState {
   SiblingChainStats rank1_siblings;
   SiblingChainStats mirror_siblings;
   int chr = -1;
-  bool fine_accepted = false;
   bool selected_reverse = false;
   bool repaired_orientation = false;
   bool path_coverage_ok = false;
@@ -2623,18 +2593,6 @@ struct Committed {
   std::uint64_t commit_qcov = 0;
   const SiblingChainStats* committed_siblings = nullptr;
 };
-
-} // namespace fa::cpu::lr::rna
-
-/**** second_pass ****/
-
-namespace fa::cpu::lr::rna {
-
-// The second coarse pass (vote.cpp): every extracted seed of the whole read re-voted and
-// the catalogue rebuilt, replacing rs.peaks and rs.loci and setting rs.coarse_pass to 2.
-// False, with peaks and loci untouched, when the re-vote is over its posting budget or
-// the rebuilt catalogue is empty.
-bool build_second_pass_catalogue(const ReadFacts& facts, ReadState& rs);
 
 } // namespace fa::cpu::lr::rna
 

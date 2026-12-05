@@ -109,9 +109,8 @@ inline constexpr int kOccDist = 500;
 //   lr:hq             N = min(500, max(200, mm_idx_cal_max_occ(index, 1.81e-4)))
 //   splice, splice:hq N = max(200, mm_idx_cal_max_occ(index, 1.62e-3))
 // where 500 is minimap2's map-hifi max_mid_occ. dna_chain_occ_thresholds()
-// hands N to the pool gate; on the splice presets N is also the second pass's,
-// the fine harvest's and the leftover step's cap (engine/engine.cpp
-// compose_rna_runtime).
+// hands N to the pool gate; on the splice presets N is also the fine harvest's
+// and the leftover step's cap (engine/engine.cpp compose_rna_runtime).
 // --max-vote-occ INT sets N for every gate alike, and 0 removes every cap;
 // --max-chain-occ INT replaces N on the pool gate only.
 //

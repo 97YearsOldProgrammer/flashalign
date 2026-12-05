@@ -858,7 +858,6 @@ void rna_plain_election(const ReadFacts& facts, const ReadState& rs,
                         const ExactAnchorPathSummary*& committed_summary,
                         std::uint64_t& committed_qcov) {
   const auto& min_intron = facts.min_intron;
-  const auto& coarse_pass = rs.coarse_pass;
   const auto& catalogue_rank1_score = rs.catalogue_rank1_score;
   const auto& read_len = facts.read_len;
   const auto& selected_path_summary = as.selected_path_summary;
@@ -876,15 +875,11 @@ void rna_plain_election(const ReadFacts& facts, const ReadState& rs,
     const ProductionRival& entry = production_rivals[i];
     if (!entry.rival.chained)
       continue;
-    const int qspan = entry.rival.q_end - entry.rival.q_begin;
     rival_scores[i] =
         rna::rna_plain_elect_score(entry.chained_path, min_intron);
-    // Eligible on the incumbent's terms: an anchor union the record can report,
-    // and on a second-pass catalogue the rescue floor.
-    const bool eligible =
-        rna::anchor_union_query_coverage(entry.chained_path,
-                                         rival_qcov[i]) &&
-        (coarse_pass != 2 || qspan >= rna::kRnaChimeraMinQueryBases);
+    // Eligible on the incumbent's terms: an anchor union the record can report.
+    const bool eligible = rna::anchor_union_query_coverage(entry.chained_path,
+                                                           rival_qcov[i]);
     if (eligible &&
         (!elected || rival_scores[i] > rival_scores[*elected]))
       elected = i;

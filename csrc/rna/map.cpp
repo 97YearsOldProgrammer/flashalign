@@ -1,4 +1,4 @@
-// The RNA conductor, RnaBackend::map_read: vote capture, the coarse catalogue, harvest and frame election, the window chains, the attempt, the realize loop and the committed record; the second pass is in vote.cpp, the election, the rival lifecycle, the MAPQ evidence, the pieces and the runner-ups in hit.cpp, the leftover in leftover.cpp.
+// The RNA conductor, RnaBackend::map_read: vote capture, the coarse catalogue, harvest and frame election, the window chains, the attempt, the realize loop and the committed record; the election, the rival lifecycle, the MAPQ evidence, the pieces and the runner-ups in hit.cpp, the leftover in leftover.cpp.
 #include "rna.h"
 
 #include "../core/core.h" // reverse_complement_encoded_u8, signed RNA coordinate/count domain
@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
-#include <cstring> // strcmp (the second pass's own typed refusal)
+#include <cstring> // strcmp
 #include <memory>
 #include <optional>
 #include <string>
@@ -715,9 +715,9 @@ namespace fa::cpu::lr::rna {
 
 namespace {
 
-// How a Stage-4 attempt ended; map_read's attempt loop acts on it: kRefused tries the
-// next pass, kEmitted returns the plain lane's record, kAccepted
-// leaves the loop for Stage 5.
+// How a Stage-4 attempt ended; map_read's attempt loop acts on it: kRefused moves to the
+// next catalogue entry, kEmitted returns the plain lane's record, kAccepted leaves the
+// loop for Stage 5.
 enum class AttemptOutcome { kRefused, kEmitted, kAccepted };
 
 } // namespace
@@ -841,8 +841,7 @@ static bool chain_rank1_window(const ReadFacts& facts, ReadState& rs, AttemptSta
 }
 
 // The committed path: the path summary, the committed chain's geometry for the shadow
-// rule, the rescue floor and the anchor-union query coverage. False when the summary or
-// the rescue floor refuses.
+// rule and the anchor-union query coverage. False when the summary refuses.
 static bool commit_attempt_path(const ReadFacts& facts, ReadState& rs, AttemptState& as,
                                 const rna::ExactAnchorPath& anchor_path) {
   auto& selected_path_summary = as.selected_path_summary;
@@ -851,7 +850,6 @@ static bool commit_attempt_path(const ReadFacts& facts, ReadState& rs, AttemptSt
   auto& selected_reverse = as.selected_reverse;
   const auto& read_len = facts.read_len;
   auto& committed_geometry_ptr = as.committed_geometry_ptr;
-  auto& coarse_pass = rs.coarse_pass;
   auto& path_coverage_ok = as.path_coverage_ok;
   auto& selected_query_covered_bases = as.selected_query_covered_bases;
 
@@ -872,15 +870,6 @@ static bool commit_attempt_path(const ReadFacts& facts, ReadState& rs, AttemptSt
       selected_path_summary.first_query_begin,
       selected_path_summary.last_query_end, selected_reverse, read_len);
   committed_geometry_ptr = &committed_geometry;
-
-  // The rescue floor: a second-pass placement is a rescue, and Stage 4's chain floor
-  // accepts very short chains, so it must explain at least kRnaChimeraMinQueryBases
-  // query bases. First-pass placements are exempt.
-  if (coarse_pass == 2 && selected_path_summary.last_query_end -
-                                  selected_path_summary.first_query_begin <
-                              rna::kRnaChimeraMinQueryBases) {
-    return false;
-  }
 
   // The committed chain's anchor-union query coverage: the map-only PAF matches field
   // and the brake's numerator.
@@ -974,7 +963,6 @@ static AttemptOutcome run_attempt(const ReadFacts& facts, ReadState& rs,
   const auto& projected_shared_reverse = facts.projected_shared_reverse;
   const auto& rctx = facts.rctx;
   auto& anchor_path_built = as.anchor_path_built;
-  auto& fine_accepted = as.fine_accepted;
   const rna::placement::CoarseLocus& rank1_locus = loci.front();
   // Per-attempt reset.
   as.reset_for_attempt(rank1_locus);
@@ -1011,7 +999,6 @@ static AttemptOutcome run_attempt(const ReadFacts& facts, ReadState& rs,
     return emit_plain_lane(facts, rs, as, anchor_path);
   }
   // CIGAR output: this placement is the primary and Stage 5 runs on it.
-  fine_accepted = true;
   return AttemptOutcome::kAccepted;
 }
 
@@ -1159,9 +1146,8 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
   if (shared_fwd_syncmer_seeds == nullptr) {
     return finish(rs, std::move(out));
   }
-  // Every consumer below, the vote, the second pass, the harvests and the
-  // leftover step, reads the stream without the read's repeated keys, capped
-  // at the vote's N.
+  // Every consumer below, the vote, the harvests and the leftover step, reads the
+  // stream without the read's repeated keys, capped at the vote's N.
   {
     std::size_t dropped = 0;
     shared_fwd_syncmer_seeds = drop_query_repeats(
@@ -1194,15 +1180,13 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
   build_coarse_catalogue(facts, rs);
   auto& loci = rs.loci;
 
-  // The second pass, when the first gives no catalogue; a read with no catalogue from
-  // either pass is refused.
-  auto& coarse_pass = rs.coarse_pass;
-  if (loci.empty() && !build_second_pass_catalogue(facts, rs)) {
+  // A read with no catalogue has no record.
+  if (loci.empty()) {
     return finish(rs, std::move(out));
   }
 
   // The catalogue's rank_score at ranks 1 and 2, the vote evidence the MAPQ reads;
-  // re-read when the second pass replaces the catalogue.
+  // re-read when Stage 4 drops a refused entry.
   read_catalogue_rank_scores(rs);
   AttemptState as;
   // Repointed at rank 1 at the top of every Stage-4 attempt, and at
@@ -1227,36 +1211,27 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
   harvest_options.max_intron = max_intron;
 
 
-  // Stage 4: rank 1 of the catalogue, one attempt per coarse pass: the budgeted
-  // catalogue's rank 1 and, if that refuses, the second pass's. Everything downstream
-  // (rivals, MAPQ, realization, lifecycle, pieces) runs on whichever catalogue placed
-  // the read. All per-attempt state is reset at the top of the loop.
+  // Stage 4: the catalogue's entries in rank order. A refused entry leaves the catalogue
+  // and the attempt goes to the entry now first, until one holds. The last entry stays
+  // in the catalogue; when it refuses too, the read has no record. Everything downstream
+  // (rivals, MAPQ, realization, lifecycle, pieces) runs on the catalogue as the walk
+  // left it. All per-attempt state is reset at the top of each attempt.
   auto& chr = as.chr;
-  auto& fine_accepted = as.fine_accepted;
   auto& selected_reverse = as.selected_reverse;
   auto& path_coverage_ok = as.path_coverage_ok;
   auto& selected_query_covered_bases = as.selected_query_covered_bases;
   auto& anchor_path_built = as.anchor_path_built;
   auto& selected_path_summary = as.selected_path_summary;
-  for (int attempt = 1; attempt <= 2; ++attempt) {
-    if (attempt == 2) {
-      // Attempt 1 placed nothing: the second pass gets one attempt, unless attempt 1
-      // already ran on it (the budgeted vote produced no catalogue).
-      if (coarse_pass == 2 || !build_second_pass_catalogue(facts, rs))
-        break;
-      read_catalogue_rank_scores(rs);
-    }
-    const AttemptOutcome outcome = run_attempt(facts, rs, as);
-    if (outcome == AttemptOutcome::kRefused) {
-      continue;
-    }
-    if (outcome == AttemptOutcome::kEmitted)
-      return finish(rs, std::move(out));
-    break;
+  AttemptOutcome outcome = run_attempt(facts, rs, as);
+  while (outcome == AttemptOutcome::kRefused && loci.size() > 1) {
+    loci.erase(loci.begin());
+    read_catalogue_rank_scores(rs);
+    outcome = run_attempt(facts, rs, as);
   }
-  if (!fine_accepted) {
+  if (outcome == AttemptOutcome::kEmitted)
+    return finish(rs, std::move(out));
+  if (outcome == AttemptOutcome::kRefused)
     return finish_fine_failure(facts, rs, as);
-  }
   const rna::ExactAnchorPath& anchor_path = anchor_path_built.bundle;
 
   // Stage 5: splice realization and rival arbitration.
