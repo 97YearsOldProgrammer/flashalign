@@ -2210,6 +2210,10 @@ bool rna_coprimary_admitted(int chain_score, int chain_anchors,
 // hold. Fixed, not tunable.
 inline constexpr int kRnaChimeraMinQueryBases = 100;
 
+// The matching bases a record of the elected family holds to be written. The family is
+// exempt from the pieces' region filter; this is its lower bound.
+inline constexpr int kRnaRecordMinMatchBases = 25;
+
 // Step 3: the realization queue's total order: chain score, then anchor count, then
 // catalogue index. Total, so the bounded budget never depends on the sort.
 bool rna_rival_queue_before(const RnaRealizedHypothesis& a,

@@ -57,10 +57,46 @@ void stamp_chain_tags(AlignResult& record, const RnaChainTags& tags) {
     record.secondary_chain_score = tags.secondary_chain_score;
 }
 
+bool holds_record_floor(const AlignResult& segment) {
+    return segment.matches >= kRnaRecordMinMatchBases;
+}
+
+// A realized family none of whose segments holds the floor: it writes no record.
+bool family_below_record_floor(const RnaSpliceRealizationResult& realized) {
+    return !realized.refused && !realized.segments.empty() &&
+           std::none_of(realized.segments.begin(), realized.segments.end(),
+                        holds_record_floor);
+}
+
 }  // namespace
 
+// The read's records when no segment of the committed family holds the floor: the
+// pieces' segments in order, the first the primary, each with its own family's MAPQ and
+// chain tags; false when there is none.
+static bool commit_pieces_only(int read_len,
+                               const std::vector<RnaChimericFamily>& chimeric,
+                               Result& out) {
+    std::vector<AlignResult> records;
+    for (const RnaChimericFamily& family : chimeric) {
+        if (family.result == nullptr) continue;
+        if (family.result->refused || family.result->segments.empty()) continue;
+        for (const AlignResult& segment : family.result->segments) {
+            records.push_back(segment);
+            records.back().mapq = family.mapq;
+            stamp_chain_tags(records.back(), family.chain_tags);
+        }
+    }
+    if (records.empty()) return false;
+    static_cast<AlignResult&>(out) = std::move(records.front());
+    out.read_len = read_len;
+    for (size_t i = 1; i < records.size(); ++i)
+        out.supplementary.push_back(std::move(records[i]));
+    return true;
+}
+
 // `chain_tags` are the committed family's, stamped on the same records as `chain_mapq`:
-// the head and its continuation segments.
+// the head and its continuation segments. A family segment with fewer than
+// kRnaRecordMinMatchBases matching bases is not a record; the pieces are not held to it.
 static bool commit_realized_alignment(
     const RnaSpliceRealizationResult& realized,
     int read_len,
@@ -70,9 +106,17 @@ static bool commit_realized_alignment(
     Result& out) {
     if (realized.refused || realized.segments.empty()) return false;
 
-    AlignResult best = realized.segments.front();
-    for (size_t i = 1; i < realized.segments.size(); ++i)
-        best.supplementary.push_back(realized.segments[i]);
+    std::size_t head = 0;
+    while (head < realized.segments.size() &&
+           !holds_record_floor(realized.segments[head]))
+        ++head;
+    if (head == realized.segments.size())
+        return commit_pieces_only(read_len, chimeric, out);
+
+    AlignResult best = realized.segments[head];
+    for (size_t i = head + 1; i < realized.segments.size(); ++i)
+        if (holds_record_floor(realized.segments[i]))
+            best.supplementary.push_back(realized.segments[i]);
 
     static_cast<AlignResult&>(out) = std::move(best);
     out.read_len = read_len;
@@ -1375,6 +1419,9 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
     primary_chain_tags.chain_score = chain_evidence.f1;
     primary_chain_tags.secondary_chain_score = primary_breakdown.f2;
   }
+  // A family without a segment that holds the floor writes no record: the first record
+  // is then a piece, with its own tags.
+  const bool family_void = rna::family_below_record_floor(realized);
   const bool commit_ok = rna::commit_realized_alignment(
       realized, read_len, chain_mapq_ptr, primary_chain_tags, chimeric_families,
       out);
@@ -1384,8 +1431,10 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
 
   // The runner-ups beside the committed record: one complete realized family per
   // surviving competitor, attached as alternative hypotheses. The realizations are
-  // moved out; nothing reads `hypotheses[i].result` past the commit.
-  attach_runner_ups(facts, rs, lc);
+  // moved out; nothing reads `hypotheses[i].result` past the commit. A family without a
+  // record has none.
+  if (!family_void)
+    attach_runner_ups(facts, rs, lc);
 
   return finish(rs, std::move(out));
 }
