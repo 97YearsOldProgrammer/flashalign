@@ -26,49 +26,51 @@ class Index {
 
   /**
    * Loads a .faix written by `flashalign index` or save().
-   * @throws std::runtime_error when the file cannot be loaded
+   * @throws std::system_error when the file cannot be opened
+   * @throws std::runtime_error when the file is invalid or unsupported
    */
   static Index load(const std::string& path);
   /**
    * Builds an index over {name, sequence} pairs, embedding the reference. Contigs are sorted
-   * by name and empty sequences skipped. Use preset_seeding() for a preset's k and s;
-   * `threads` 0 uses every available core. The index records no preset.
+   * by name and empty sequences skipped; duplicate or empty contig names are rejected.
+   * Use preset_seeding() for a preset's k and s; `threads` 0 uses available CPUs.
+   * An optional `preset` stamps the build preset into the index header.
+   * @throws std::invalid_argument for invalid k/s/threads/preset, empty/duplicate names, or no sequences
    * @throws std::runtime_error when the build fails
    */
   static Index build(
       const std::vector<std::pair<std::string, std::string>>& references,
-      int k = 21, int syncmer_s = 9, int threads = 0);
+      int k = 21, int syncmer_s = 9, int threads = 0,
+      const std::string& preset = "");
   /**
    * Builds an index from a FASTA file (plain, gzip or bgzf, or "-" for stdin), as build().
-   * It maps the same as a `flashalign index` build with the same k and s.
-   * @throws std::runtime_error when the file cannot be read, is not FASTA or FASTQ, or holds
-   * no sequence
+   * @throws std::system_error when the path cannot be opened
+   * @throws std::invalid_argument for invalid k/s/threads/preset or duplicate contig names
+   * @throws std::runtime_error when the file cannot be read or holds no sequence
    */
   static Index build_from_fasta(
       const std::string& path, int k = 21, int syncmer_s = 9,
-      int threads = 0);
+      int threads = 0, const std::string& preset = "");
   /**
    * Whether `path` is a .faix, judged from its header, not its name. Never throws; false for
    * "-" and for a path that cannot be opened.
    */
   static bool is_index_file(const std::string& path);
 
-  /** Writes the index as a .faix. @throws std::runtime_error on failure */
+  /** Writes the index as a .faix. @throws std::system_error / std::runtime_error on failure */
   void save(const std::string& path) const;
   /** Seed k-mer length. */
   int k() const;
   /** Closed-syncmer s. */
   int syncmer_s() const;
-  /** Whether the reference sequence is embedded (sequence() needs it). */
+  /** Whether the reference sequence is embedded (sequence() and base alignment need it). */
   bool has_reference() const;
   /** Total reference bases. */
   std::int64_t total_bases() const;
   /** Memory held by the index, in megabytes. */
   double memory_megabytes() const;
   /**
-   * The preset recorded in the .faix header by `flashalign index -x`, or "" when none is
-   * recorded (always for build() and build_from_fasta()). `flashalign align` without -x maps
-   * under it.
+   * The preset recorded in the .faix header, or "" when none was recorded.
    */
   std::string preset() const;
   /** Reference sequence names, in index order. */
@@ -77,11 +79,10 @@ class Index {
   std::vector<std::int64_t> reference_lengths() const;
   /**
    * The reference slice [start, end) of `name`, uppercase, with every non-ACGT base as 'N'.
-   * `end == -1` means the contig end. Clamped as mappy's Aligner.seq(): a negative start is
-   * 0, an end past the contig is its length, and start >= end gives "".
+   * `end == -1` means the contig end. Clamped as mappy's Aligner.seq().
    *
-   * The first call unpacks the whole reference at one byte per base (about 3 GB for a human
-   * genome) and caches it for every copy of this Index; later calls only copy.
+   * The first call unpacks the whole reference at one byte per base and caches it for every
+   * copy of this Index; later calls only copy.
    * @throws std::out_of_range for an unknown name
    * @throws std::logic_error when the index embeds no reference
    */

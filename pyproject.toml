@@ -71,7 +71,7 @@ archs = ["auto64"]
 build-verbosity = 1
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
-test-command = "python -c 'import flashalign; print(flashalign.__version__)'"
+test-command = "python -c 'import random, flashalign as fa; rng = random.Random(7); ref = \"\".join(rng.choices(\"ACGT\", k=4000)); a = fa.Aligner({\"c1\": ref}, preset=\"lr:hq\"); h = a.map(ref[500:1500]); assert len(h) == 1 and h[0].ctg == \"c1\" and h[0].trans_strand == 0 and \"cg:Z:\" in a.paf(\"r1\", ref[500:1500]); assert fa.revcomp(\"ACGTT\") == \"AACGT\"; print(fa.__version__)'"
 
 [tool.cibuildwheel.macos.environment]
 MACOSX_DEPLOYMENT_TARGET = "11.0"

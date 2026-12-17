@@ -17,13 +17,13 @@ struct FastxRecord {
 };
 
 /**
- * Streaming FASTA/FASTQ reader, the one the CLI uses. Reads plain, gzip and bgzf files
- * (multi-member gzip included) and "-" for stdin; not unaligned BAM. Sequences are returned
- * uppercased; names, comments and qualities as they are.
+ * Streaming FASTA/FASTQ reader, driving the CLI's reader. Reads plain, gzip and bgzf files
+ * (multi-member gzip included) and "-" for stdin; refuses BAM, CRAM and SAM text. Sequences
+ * are returned uppercased; names, comments and qualities as they are. Thread-safe.
  */
 class FastxReader {
  public:
-  /** @throws std::runtime_error if the path cannot be opened */
+  /** @throws std::system_error if the path cannot be opened; std::runtime_error for unsupported format */
   explicit FastxReader(const std::string& path);
   ~FastxReader();
   FastxReader(FastxReader&&) noexcept;
@@ -32,12 +32,18 @@ class FastxReader {
   FastxReader& operator=(const FastxReader&) = delete;
 
   /**
-   * Reads the next record into `out`.
+   * Reads the next record into `out`. Automatically closes the underlying handle at EOF.
    * @return true on success, false at end of file
-   * @throws std::runtime_error on a read error, a truncated FASTQ or a quality/sequence
-   *         length mismatch
+   * @throws std::invalid_argument if called after close()
+   * @throws std::runtime_error on a read error, truncated FASTQ or qual/seq length mismatch
    */
   bool next(FastxRecord& out);
+
+  /** Closes the underlying file handle immediately (idempotent). */
+  void close();
+
+  /** Whether close() has been called. */
+  bool closed() const;
 
  private:
   struct Impl;

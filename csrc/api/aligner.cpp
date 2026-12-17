@@ -164,6 +164,11 @@ void LongReadAligner::reconfigure(const ResolvedOptions& config) {
   });
 }
 
+void LongReadAligner::update_cigar_replay(::fa::cpu::options::CsMode cs,
+                                          bool emit_md) {
+  impl_->write([&] { impl_->a->update_cigar_replay(cs, emit_md); });
+}
+
 int LongReadAligner::get_index_syncmer_s() const {
   return impl_->read([&] { return impl_->a->get_index_syncmer_s(); });
 }

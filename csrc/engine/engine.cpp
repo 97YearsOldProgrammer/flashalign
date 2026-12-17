@@ -126,16 +126,10 @@ LongReadEngine::from_shared_index(std::shared_ptr<SeedIndex> index,
   auto obj = std::make_unique<LongReadEngine>();
   obj->index_ = std::move(index);
   obj->index_threads_ = config.common.num_threads;
-  if (!(obj->index_->has_reference_payload() &&
-        obj->index_->reference_chromosomes_u8(
-            obj->chr_encs_, config.common.num_threads))) {
-    throw std::runtime_error(
-        "the index does not embed its reference sequence (built with "
-        "--idx-no-seq); an Aligner needs it");
-  }
+  obj->shared_index_ = true;
   obj->bind_index_reference_metadata();
-  // Configure after binding the reference names: loading a junction BED resolves its
-  // contigs against them.
+  // install_config validates reference availability, uses packed DNA reference when
+  // embedded, and unpacks 8-bit chromosomes only for RNA presets.
   obj->reconfigure(config);
   if (obj->index_->k() != obj->cfg_.index.k) {
     throw std::invalid_argument(
@@ -309,6 +303,7 @@ LongReadSeedContext LongReadEngine::make_seed_context() const {
 
 void LongReadEngine::compose_rna_runtime(
                          const ::fa::cpu::options::ResolvedOptions& config,
+                         const std::vector<std::vector<uint8_t>>& ref_encs,
                          rna::Context &next_rna_ctx,
                          LongReadSeedContext &next_rna_seed_ctx) const {
   const auto* rna_mapping = config.rna();
@@ -384,7 +379,7 @@ void LongReadEngine::compose_rna_runtime(
   if (rna_mapping && !rna_mapping->junction_bed.empty()) {
     opts.known_junctions = std::make_shared<const rna::KnownJunctionStore>(
         rna::KnownJunctionStore::load_bed(
-            rna_mapping->junction_bed, chr_names_, chr_encs_));
+            rna_mapping->junction_bed, chr_names_, ref_encs));
   }
 
   next_rna_ctx.ref = ::fa::cpu::engine::ReferenceContext{
@@ -393,15 +388,15 @@ void LongReadEngine::compose_rna_runtime(
   next_rna_ctx.coordinate_domain_refusal =
       ::fa::cpu::mapping::CoordinateDomainRefusal::None;
   int checked_reference_count = 0;
-  if (chr_names_.size() != chr_encs_.size()) {
+  if (chr_names_.size() != ref_encs.size()) {
     next_rna_ctx.coordinate_domain_refusal =
         ::fa::cpu::mapping::CoordinateDomainRefusal::ReferenceShapeMismatch;
   } else if (!::fa::cpu::mapping::checked_size_to_int(
-                 chr_encs_.size(), checked_reference_count)) {
+                 ref_encs.size(), checked_reference_count)) {
     next_rna_ctx.coordinate_domain_refusal =
         ::fa::cpu::mapping::CoordinateDomainRefusal::UnrepresentableCount;
   } else {
-    for (const auto& encoded_reference : chr_encs_) {
+    for (const auto& encoded_reference : ref_encs) {
       int checked_reference_length = 0;
       if (!::fa::cpu::mapping::checked_size_to_int(
               encoded_reference.size(), checked_reference_length)) {
@@ -439,17 +434,58 @@ void LongReadEngine::validate_reconfiguration(
   }
 }
 
+void LongReadEngine::update_cigar_replay(::fa::cpu::options::CsMode cs,
+                                         bool emit_md) {
+  cfg_.common.cs = cs;
+  cfg_.common.emit_md = emit_md;
+  rna_ctx_.opts.cigar_replay_request = cigar_replay_request_for(cfg_.common);
+}
+
 void LongReadEngine::install_config(
     const ::fa::cpu::options::ResolvedOptions& config) {
   validate_reconfiguration(config);
+  // Ensure reference bases are available whenever a shared index switches preset or needs CIGAR.
+  std::vector<std::vector<uint8_t>> unpacked_rna;
+  bool commit_unpacked_rna = false;
+  bool next_packed_reference = packed_reference_;
+  if (shared_index_) {
+    if (config.is_rna()) {
+      if (chr_encs_.empty()) {
+        if (!index_ || !index_->has_reference_payload() ||
+            !index_->reference_chromosomes_u8(unpacked_rna,
+                                              config.common.num_threads)) {
+          throw std::invalid_argument(
+              "the index does not embed its reference sequence (built with "
+              "--idx-no-seq); splice alignment requires it");
+        }
+        commit_unpacked_rna = true;
+        next_packed_reference = false;
+      }
+    } else if (chr_encs_.empty() && !next_packed_reference) {
+      if (index_ && index_->has_reference_payload()) {
+        next_packed_reference = true;
+      } else if (config.common.enable_full_read_cigar) {
+        throw std::invalid_argument(
+            "the index does not embed its reference sequence (built with "
+            "--idx-no-seq); base-level alignment requires it");
+      }
+    }
+  }
+
   // Resolve the occurrence cap before composing the contexts that read it.
   ::fa::cpu::options::ResolvedOptions next_config = config;
   resolve_index_occ_cap_into(next_config);
   rna::Context next_rna_ctx;
   LongReadSeedContext next_rna_seed_ctx;
-  compose_rna_runtime(next_config, next_rna_ctx, next_rna_seed_ctx);
+  const auto& rna_ref_encs = commit_unpacked_rna ? unpacked_rna : chr_encs_;
+  compose_rna_runtime(next_config, rna_ref_encs, next_rna_ctx,
+                      next_rna_seed_ctx);
 
   // Commit only once everything above has succeeded.
+  if (commit_unpacked_rna) {
+    chr_encs_ = std::move(unpacked_rna);
+  }
+  packed_reference_ = next_packed_reference;
   cfg_ = std::move(next_config);
   rna_ctx_ = std::move(next_rna_ctx);
   rna_seed_ctx_ = std::move(next_rna_seed_ctx);
@@ -459,7 +495,7 @@ void LongReadEngine::install_config(
 void LongReadEngine::compose_rna_runtime() {
   rna::Context next_rna_ctx;
   LongReadSeedContext next_rna_seed_ctx;
-  compose_rna_runtime(cfg_, next_rna_ctx, next_rna_seed_ctx);
+  compose_rna_runtime(cfg_, chr_encs_, next_rna_ctx, next_rna_seed_ctx);
   rna_ctx_ = std::move(next_rna_ctx);
   rna_seed_ctx_ = std::move(next_rna_seed_ctx);
 }

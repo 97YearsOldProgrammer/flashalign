@@ -487,6 +487,12 @@ void apply_secondary_and_junction_overrides(bool rna_mode,
   if (!rna_mode && user.rna_rival_min_diff)
     throw std::invalid_argument(
         "--rival-min-diff is valid only with an RNA preset");
+  if (!rna_mode && user.rna_max_intron)
+    throw std::invalid_argument(
+        "-G is valid only with an RNA preset");
+  if (!rna_mode && user.rna_strand)
+    throw std::invalid_argument(
+        "-u is valid only with an RNA preset");
   // -p, minimap2's pri_ratio. Validated here as well as in the CLI, for the
   // Python binding.
   if (user.pri_ratio) {
@@ -684,10 +690,19 @@ void apply_vote_overrides(bool rna_mode, bool overlap_mode,
         "-v is valid only with a DNA preset; the splice presets take "
         "--vote-spacing");
   if (user.max_query_seeds_per_strand) {
-    common.max_query_seeds_per_strand =
-        std::max(0, *user.max_query_seeds_per_strand);
+    if (*user.max_query_seeds_per_strand < 0)
+      throw std::invalid_argument("-v: seeds per strand must be >= 0");
+    common.max_query_seeds_per_strand = *user.max_query_seeds_per_strand;
   }
-  if (user.query_tiles) mapping.query_tiles = *user.query_tiles;
+  if (user.query_tiles) {
+    if (*user.query_tiles < 1 ||
+        *user.query_tiles > ::fa::cpu::voting::kMaxQueryTiles) {
+      throw std::invalid_argument(
+          "-v: query tiles per read must be within 1.." +
+          std::to_string(::fa::cpu::voting::kMaxQueryTiles));
+    }
+    mapping.query_tiles = *user.query_tiles;
+  }
   if (!rna_mode && user.rna_vote_seed_spacing)
     throw std::invalid_argument(
         "--vote-spacing is valid only with an RNA preset");
@@ -697,7 +712,17 @@ void apply_vote_overrides(bool rna_mode, bool overlap_mode,
     rna->vote_seed_spacing = *user.rna_vote_seed_spacing;
   }
   if (user.min_support) {
-    common.min_support = std::max(0, *user.min_support);
+    if (*user.min_support < 0)
+      throw std::invalid_argument("--min-support must be >= 0");
+    common.min_support = *user.min_support;
+  }
+  if (!rna_mode && user.max_query_seeds_per_strand &&
+      *user.max_query_seeds_per_strand > 0 &&
+      *user.max_query_seeds_per_strand < common.min_support) {
+    throw std::invalid_argument(
+        "-v (" + std::to_string(*user.max_query_seeds_per_strand) +
+        ") must be >= --min-support (" + std::to_string(common.min_support) +
+        ") or 0");
   }
   if (rna_mode && user.min_chain_score)
     throw std::invalid_argument("-m is valid only with a DNA preset");
@@ -780,10 +805,16 @@ void apply_band_and_gap_overrides(bool rna_mode,
     mapping.cigar_dp_bw = *user.rna_max_intron;
     mapping.cigar_dp_bw_long = *user.rna_max_intron;
   }
-  if (user.dp_bw)
-    mapping.cigar_dp_bw = std::max(1, *user.dp_bw);
-  if (user.dp_bw_long)
-    mapping.cigar_dp_bw_long = std::max(1, *user.dp_bw_long);
+  if (user.dp_bw) {
+    if (*user.dp_bw <= 0)
+      throw std::invalid_argument("-r NUM1 must be > 0");
+    mapping.cigar_dp_bw = *user.dp_bw;
+  }
+  if (user.dp_bw_long) {
+    if (*user.dp_bw_long <= 0)
+      throw std::invalid_argument("-r NUM2 must be > 0");
+    mapping.cigar_dp_bw_long = *user.dp_bw_long;
+  }
   // minimap2's mm_check_opt.
   if (mapping.cigar_dp_bw > mapping.cigar_dp_bw_long)
     throw std::invalid_argument(
@@ -792,8 +823,11 @@ void apply_band_and_gap_overrides(bool rna_mode,
         std::to_string(mapping.cigar_dp_bw_long) + ")");
   // -g, minimap2's max_gap: the DP's gap, on a splice preset the fine chain's
   // query gap, and on an overlap preset the chain link's bound.
-  if (user.dp_max_gap)
-    mapping.cigar_dp_max_gap = std::max(1, *user.dp_max_gap);
+  if (user.dp_max_gap) {
+    if (*user.dp_max_gap <= 0)
+      throw std::invalid_argument("-g must be > 0");
+    mapping.cigar_dp_max_gap = *user.dp_max_gap;
+  }
 }
 
 // The splice presets' introns and strand, then minimap2's checks on their
@@ -976,10 +1010,14 @@ ResolvedMapOptions resolve_options(const ResolveRequest& request) {
   if (user.dp_gap_extend2)
     dp_gap_extend2 = typed(*user.dp_gap_extend2, 0);
   if (user.dp_tail_zdrop) {
+    if (*user.dp_tail_zdrop < 0)
+      throw std::invalid_argument("-z must be >= 0");
     dp_tail_zdrop = *user.dp_tail_zdrop;
     // As in minimap2, a scalar -z also sets the inversion Z-drop.
     const int inversion_zdrop =
         user.dp_inversion_zdrop.value_or(*user.dp_tail_zdrop);
+    if (inversion_zdrop < 0)
+      throw std::invalid_argument("inversion Z-drop must be >= 0");
     dp_inversion_zdrop = inversion_zdrop;
     if (rna)
       rna->splice_inversion_zdrop = inversion_zdrop;
@@ -999,7 +1037,9 @@ ResolvedMapOptions resolve_options(const ResolveRequest& request) {
     mapping.fill_dp_inversion_zdrop = mapping.cigar_dp_inversion_zdrop;
   }
   if (user.dp_min_dp_max) {
-    mapping.cigar_dp_min_dp_max = std::max(0, *user.dp_min_dp_max);
+    if (*user.dp_min_dp_max < 0)
+      throw std::invalid_argument("-S / --min-dp-score must be >= 0");
+    mapping.cigar_dp_min_dp_max = *user.dp_min_dp_max;
   }
   apply_band_and_gap_overrides(rna_mode, mapping, user);
 

@@ -11,15 +11,25 @@
 #include "../seed/seed.h"
 #include "../threading/threading.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 /**** public ****/
@@ -46,147 +56,312 @@ CsMode public_cs(fa::cpu::options::CsMode mode) {
   return CsMode::None;
 }
 
-// The overlap presets leave each read out of its own mapping, found in the
-// index by the read's name, and map() and map_batch() take no name.
-void refuse_overlap_preset(const std::string& preset) {
+void throw_errno(int err, const std::string& message) {
+  throw std::system_error(err, std::generic_category(), message);
+}
+
+void check_readable_file(const std::string& path, const std::string& context) {
+  if (path == "-") return;
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0)
+    throw_errno(errno, context + ": " + path);
+  if (S_ISDIR(st.st_mode))
+    throw_errno(EISDIR, context + ": " + path);
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0)
+    throw_errno(errno, context + ": " + path);
+  ::close(fd);
+}
+
+// Refuses presets the public API does not support: overlap presets (need per-read self-contig
+// exclusion).
+void refuse_unsupported_preset(const std::string& preset) {
   if (fa::cpu::options::is_overlap_preset(preset)) {
     throw std::invalid_argument(
         "flashalign: preset '" + preset +
         "' is refused here: it maps reads against an index of the same reads "
-        "and finds each read's own contig by the read's name, which this API "
-        "does not pass; run 'flashalign align -x " + preset + "' instead");
+        "and excludes each read's own contig; run 'flashalign align -x " +
+        preset + "' instead");
   }
+}
+
+void validate_public_preset(const std::string& preset) {
+  if (!fa::cpu::options::preset_is_valid(preset)) {
+    throw std::invalid_argument(
+        "flashalign: unknown preset: " + preset);
+  }
+  refuse_unsupported_preset(preset);
+}
+
+int parse_rna_strand_mode(const std::string& mode) {
+  if (mode == "auto" || mode == "b") return 0;
+  if (mode == "forward" || mode == "f") return 1;
+  if (mode == "reverse" || mode == "r") return 2;
+  if (mode == "none" || mode == "n") return 3;
+  throw std::invalid_argument(
+      "flashalign: rna_strand_mode expects 'auto'/'b', 'forward'/'f', "
+      "'reverse'/'r' or 'none'/'n' (got '" + mode + "')");
+}
+
+std::string rna_strand_mode_name(int mode) {
+  switch (mode) {
+    case 0: return "auto";
+    case 1: return "forward";
+    case 2: return "reverse";
+    case 3: return "none";
+    default: return "auto";
+  }
+}
+
+void validate_paf_query_name(const std::string& name) {
+  if (name.empty()) {
+    throw std::invalid_argument("flashalign: PAF query name must be non-empty");
+  }
+  for (const unsigned char ch : name) {
+    if (ch <= ' ' || ch == 0x7f) {
+      throw std::invalid_argument(
+          "flashalign: PAF query name must not contain whitespace or control characters");
+    }
+  }
+}
+
+void validate_index_params(int k, int syncmer_s, int threads,
+                           const std::string& preset) {
+  if (k < 1 || k > fa::cpu::kFaixMaxK) {
+    throw std::invalid_argument(
+        "flashalign: k must be within [1," +
+        std::to_string(fa::cpu::kFaixMaxK) + "] (got " + std::to_string(k) + ")");
+  }
+  if (syncmer_s < 1 || syncmer_s > k) {
+    throw std::invalid_argument(
+        "flashalign: syncmer_s must be within [1,k] (k=" + std::to_string(k) +
+        ", got " + std::to_string(syncmer_s) + ")");
+  }
+  if (threads < 0) {
+    throw std::invalid_argument(
+        "flashalign: threads must be >= 0 (got " + std::to_string(threads) + ")");
+  }
+  if (!preset.empty()) {
+    validate_public_preset(preset);
+  }
+}
+
+bool is_sam_text_file(const std::string& path) {
+  if (path == "-") return false;
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) return false;
+  char head[4] = {0, 0, 0, 0};
+  const std::size_t got = std::fread(head, 1, sizeof(head), file);
+  std::fclose(file);
+  if (got != sizeof(head) || head[0] != '@' || head[3] != '\t') return false;
+  const std::string_view tag(head + 1, 2);
+  return tag == "HD" || tag == "SQ" || tag == "RG" || tag == "PG" || tag == "CO";
 }
 
 fa::cpu::options::ResolvedOptions resolve_config(
     const Config& source, int index_k = -1, int index_s = -1) {
-  if (!fa::cpu::options::preset_is_valid(source.preset)) {
+  validate_public_preset(source.preset);
+  if (source.threads < 0) {
     throw std::invalid_argument(
-        "flashalign: unknown preset: " + source.preset);
+        "flashalign: threads must be >= 0 (got " +
+        std::to_string(source.threads) + ")");
   }
-  refuse_overlap_preset(source.preset);
+  const bool rna_mode = fa::cpu::options::is_rna_preset(source.preset);
+
   fa::cpu::options::ResolveRequest request;
   request.preset = source.preset;
   if (index_k > 0 && index_s > 0) {
     request.index.has_index = true;
     request.index.k = index_k;
     request.index.syncmer_s = index_s;
-  } else {
-    if (source.k > 0) request.user.k = source.k;
-    if (source.syncmer_s > 0)
-      request.user.syncmer_s = source.syncmer_s;
   }
-  if (source.min_support >= 0)
-    request.user.min_support = source.min_support;
-  if (source.max_query_seeds >= 0) {
-    request.user.max_query_seeds_per_strand = source.max_query_seeds;
-  }
-  if (source.vote_seed_spacing >= 0)
-    request.user.rna_vote_seed_spacing = source.vote_seed_spacing;
-  request.user.enable_full_read_cigar = source.full_read_cigar;
-  request.user.syncmer_downsample =
-      std::max(1, source.syncmer_downsample);
-  if (source.vote_diag_bin_width != -1) {
-    if (source.vote_diag_bin_width <= 0) {
-      throw std::invalid_argument(
-          "flashalign: vote_diag_bin_width must be -1 (inherit preset) or "
-          "a positive integer (got " +
-          std::to_string(source.vote_diag_bin_width) + ")");
-    }
-    request.user.vote_diag_bin_width = source.vote_diag_bin_width;
-  }
-  if (source.long_primary_occ_cap >= 0)
-    request.user.primary_occ_cap = source.long_primary_occ_cap;
-  if (source.long_occ_cap >= 0)
-    request.user.long_occ_cap = source.long_occ_cap;
+  // Always forward explicit k/syncmer_s so the resolver rejects contradictions with an index.
+  if (source.k) request.user.k = *source.k;
+  if (source.syncmer_s) request.user.syncmer_s = *source.syncmer_s;
   request.user.num_threads =
       source.threads > 0
           ? source.threads
           : fa::cpu::threading::default_thread_count();
-  if (source.dp_match >= 0)
-    request.user.dp_match = source.dp_match;
-  if (source.dp_mismatch >= 0)
-    request.user.dp_mismatch = source.dp_mismatch;
-  if (source.dp_score_n >= 0)
-    request.user.dp_ambi = source.dp_score_n;
-  if (source.dp_gap_open1 >= 0)
-    request.user.dp_gap_open1 = source.dp_gap_open1;
-  if (source.dp_gap_extend1 >= 0)
-    request.user.dp_gap_extend1 = source.dp_gap_extend1;
-  if (source.dp_gap_open2 >= 0)
-    request.user.dp_gap_open2 = source.dp_gap_open2;
-  if (source.dp_gap_extend2 >= 0)
-    request.user.dp_gap_extend2 = source.dp_gap_extend2;
-  if (source.dp_zdrop >= 0)
-    request.user.dp_tail_zdrop = source.dp_zdrop;
-  // dp_zdrop_inv is -z's second value: -1 follows dp_zdrop, as a lone -z does.
-  if (source.dp_zdrop_inv >= 0) {
-    if (source.dp_zdrop < 0) {
+  request.user.enable_full_read_cigar = source.full_read_cigar;
+
+  // Placement
+  if (source.dp_max_gap) request.user.dp_max_gap = *source.dp_max_gap;
+  if (source.dp_bw) request.user.dp_bw = *source.dp_bw;
+  if (source.dp_bw_long) request.user.dp_bw_long = *source.dp_bw_long;
+  if (source.min_chain_score) request.user.min_chain_score = *source.min_chain_score;
+  if (source.pri_ratio) request.user.pri_ratio = *source.pri_ratio;
+  if (source.best_n) {
+    if (*source.best_n < 0 || *source.best_n == std::numeric_limits<int>::max()) {
+      throw std::invalid_argument(
+          "flashalign: best_n must be >= 0 (got " +
+          std::to_string(*source.best_n) + ")");
+    }
+    if (*source.best_n > 0) {
+      if (rna_mode)
+        request.user.rna_max_loci = *source.best_n + 1;
+      else
+        request.user.dna_secondary_max = *source.best_n;
+    }
+  }
+  if (source.min_support) request.user.min_support = *source.min_support;
+  if (source.max_vote_occ) {
+    if (*source.max_vote_occ < 0) {
+      throw std::invalid_argument(
+          "flashalign: max_vote_occ must be >= 0 (got " +
+          std::to_string(*source.max_vote_occ) + ")");
+    }
+    if (*source.max_vote_occ == 0) {
+      request.user.occ_policy = std::string("off");
+    } else {
+      request.user.occ_policy = std::string("fixed");
+      request.user.primary_occ_cap = *source.max_vote_occ;
+    }
+  }
+  if (source.vote_ratio) request.user.dna_vote_admission_ratio = *source.vote_ratio;
+  if (source.max_chain_occ) request.user.dna_pool_gate_occ = *source.max_chain_occ;
+  if (source.q_occ_frac) request.user.query_occ_frac = *source.q_occ_frac;
+  if (source.occ_dist) request.user.occ_dist = *source.occ_dist;
+  if (source.max_query_seeds)
+    request.user.max_query_seeds_per_strand = *source.max_query_seeds;
+  if (source.query_tiles) request.user.query_tiles = *source.query_tiles;
+  if (source.vote_diag_bin_width)
+    request.user.vote_diag_bin_width = *source.vote_diag_bin_width;
+  if (source.vote_diag_slope_den)
+    request.user.vote_diag_slope_den = *source.vote_diag_slope_den;
+  if (source.vote_diag_width_max)
+    request.user.vote_diag_width_max = *source.vote_diag_width_max;
+  if (source.max_cands) request.user.max_cands = *source.max_cands;
+
+  // Alignment (reject negative/invalid RNA DP values before resolver clamps them for CLI compat)
+  if (rna_mode) {
+    if (source.dp_match && (*source.dp_match < 1 || *source.dp_match > 127))
+      throw std::invalid_argument("RNA match score (-A) must be within [1,127]");
+    if (source.dp_mismatch && (*source.dp_mismatch < 1 || *source.dp_mismatch > 127))
+      throw std::invalid_argument("RNA mismatch penalty (-B) must be within [1,127]");
+    if (source.dp_score_n && *source.dp_score_n < 0)
+      throw std::invalid_argument("RNA --score-N must be >= 0");
+    if (source.dp_gap_open1 && *source.dp_gap_open1 <= 0)
+      throw std::invalid_argument("RNA -O1 must be > 0");
+    if (source.dp_gap_extend1 && *source.dp_gap_extend1 <= 0)
+      throw std::invalid_argument("RNA -E1 must be > 0");
+    if (source.dp_gap_open2 && *source.dp_gap_open2 < 0)
+      throw std::invalid_argument("RNA -O2 must be >= 0");
+    if (source.dp_gap_extend2 && *source.dp_gap_extend2 != 0)
+      throw std::invalid_argument("the splice presets require E2 to be 0");
+  }
+  if (source.dp_match) request.user.dp_match = *source.dp_match;
+  if (source.dp_mismatch) request.user.dp_mismatch = *source.dp_mismatch;
+  if (source.dp_score_n) request.user.dp_ambi = *source.dp_score_n;
+  if (source.dp_gap_open1) request.user.dp_gap_open1 = *source.dp_gap_open1;
+  if (source.dp_gap_extend1) request.user.dp_gap_extend1 = *source.dp_gap_extend1;
+  if (source.dp_gap_open2) request.user.dp_gap_open2 = *source.dp_gap_open2;
+  if (source.dp_gap_extend2) request.user.dp_gap_extend2 = *source.dp_gap_extend2;
+  if (source.dp_zdrop) request.user.dp_tail_zdrop = *source.dp_zdrop;
+  if (source.dp_zdrop_inv) {
+    if (!source.dp_zdrop) {
       throw std::invalid_argument(
           "flashalign: dp_zdrop_inv needs dp_zdrop, as -z INT1,INT2 does");
     }
-    if (source.dp_zdrop < source.dp_zdrop_inv) {
+    if (*source.dp_zdrop_inv < 0) {
       throw std::invalid_argument(
-          "flashalign: dp_zdrop (" + std::to_string(source.dp_zdrop) +
-          ") is less than dp_zdrop_inv (" +
-          std::to_string(source.dp_zdrop_inv) +
-          "); lower dp_zdrop_inv too, or set it to -1 to follow dp_zdrop");
+          "flashalign: dp_zdrop_inv must be >= 0 (got " +
+          std::to_string(*source.dp_zdrop_inv) + ")");
     }
-    request.user.dp_inversion_zdrop = source.dp_zdrop_inv;
+    if (*source.dp_zdrop < *source.dp_zdrop_inv) {
+      throw std::invalid_argument(
+          "flashalign: dp_zdrop (" + std::to_string(*source.dp_zdrop) +
+          ") is less than dp_zdrop_inv (" +
+          std::to_string(*source.dp_zdrop_inv) +
+          "); lower dp_zdrop_inv too, or leave it unset to follow dp_zdrop");
+    }
+    request.user.dp_inversion_zdrop = *source.dp_zdrop_inv;
   }
-  if (source.dp_end_bonus >= -1) {
-    request.user.dp_tail_end_bonus = source.dp_end_bonus;
+  if (source.dp_end_bonus) request.user.dp_tail_end_bonus = *source.dp_end_bonus;
+  if (source.dp_min_score) request.user.dp_min_dp_max = *source.dp_min_score;
+
+  // Splice (forwarded unconditionally so the resolver rejects splice options on DNA presets)
+  if (source.rna_max_intron) request.user.rna_max_intron = *source.rna_max_intron;
+  if (source.rna_strand_mode) {
+    if (!rna_mode) {
+      throw std::invalid_argument(
+          "flashalign: rna_strand_mode (-u) is valid only with an RNA preset");
+    }
+    request.user.rna_strand = parse_rna_strand_mode(*source.rna_strand_mode);
   }
-  if (source.dp_min_score >= 0)
-    request.user.dp_min_dp_max = source.dp_min_score;
-  // Only an explicit bandwidth is passed. On a splice preset it applies after
-  // rna_max_intron, as a -r typed after -G.
-  if (source.dp_bw > 0) request.user.dp_bw = source.dp_bw;
-  if (source.dp_bw_long > 0) request.user.dp_bw_long = source.dp_bw_long;
+  if (source.rna_junction_bed && !source.rna_junction_bed->empty())
+    request.user.rna_junction_bed = *source.rna_junction_bed;
+  if (source.rna_junction_bonus)
+    request.user.rna_junction_bonus = *source.rna_junction_bonus;
+  if (source.vote_seed_spacing)
+    request.user.rna_vote_seed_spacing = *source.vote_seed_spacing;
+
+  // Output content
   request.user.cs = internal_cs(source.cs);
   request.user.emit_md = source.emit_md;
   request.user.emit_eqx = source.emit_eqx;
-  if (fa::cpu::options::is_rna_preset(source.preset)) {
-    request.user.rna_min_intron = std::max(1, source.rna_min_intron);
-    request.user.rna_max_intron =
-        std::max(*request.user.rna_min_intron, source.rna_max_intron);
-    request.user.rna_strand = source.rna_strand_mode;
-    if (!source.rna_junction_bed.empty())
-      request.user.rna_junction_bed = source.rna_junction_bed;
-    if (source.rna_junction_bonus >= 0)
-      request.user.rna_junction_bonus = source.rna_junction_bonus;
-    if (source.rna_rival_pri_ratio >= 0.0)
-      request.user.pri_ratio = source.rna_rival_pri_ratio;
-    if (source.rna_max_loci >= 0)
-      request.user.rna_max_loci = source.rna_max_loci;
-  }
+
   fa::cpu::options::ResolvedOptions config =
       fa::cpu::options::resolve_options(request).resolved();
+  if (config.is_rna() && !config.rna()->junction_bed.empty()) {
+    check_readable_file(config.rna()->junction_bed,
+                        "flashalign: cannot open RNA junction BED");
+  }
   return config;
 }
 
 Config to_public_config(const fa::cpu::options::ResolvedOptions& source,
-                        std::string preset) {
+                        std::string preset, bool best_n_zero) {
   const auto& mapping = source.long_read();
   const auto* rna = source.rna();
   Config config;
   config.preset = std::move(preset);
   config.k = source.index.k;
-  config.min_support = source.common.min_support;
-  // A splice preset's seeds per strand follow vote_seed_spacing.
-  config.max_query_seeds =
-      rna ? -1 : source.common.max_query_seeds_per_strand;
-  config.vote_seed_spacing = rna ? rna->vote_seed_spacing : -1;
-  config.full_read_cigar = source.common.enable_full_read_cigar;
   config.syncmer_s = source.index.syncmer_s;
-  config.syncmer_downsample = source.index.syncmer_downsample;
-  // The base width; setting it keeps the preset's read-length term.
-  config.vote_diag_bin_width = mapping.vote_diag_bin_width;
-  config.long_occ_cap = mapping.long_occ_cap;
-  config.long_primary_occ_cap = mapping.long_primary_occ_cap;
   config.threads = source.common.num_threads;
-  // DNA: the gap-fill row, which these set; the end row is the preset's, and
-  // on an asm preset the two rows are one.
+  config.full_read_cigar = source.common.enable_full_read_cigar;
+
+  // Placement
+  config.dp_max_gap = mapping.cigar_dp_max_gap;
+  // On a splice preset -G sets both -r values; leave unset where they still follow it so
+  // editing rna_max_intron on a copy keeps updating both bands.
+  if (!(rna && mapping.cigar_dp_bw == rna->max_intron))
+    config.dp_bw = mapping.cigar_dp_bw;
+  if (!(rna && mapping.cigar_dp_bw_long == rna->max_intron))
+    config.dp_bw_long = mapping.cigar_dp_bw_long;
+  if (!rna) config.min_chain_score = mapping.min_chain_score;
+  config.pri_ratio = rna ? rna->rival_pri_ratio : mapping.pri_ratio;
+  config.best_n =
+      best_n_zero ? 0 : (rna ? rna->rival_realize_max : mapping.secondary_max);
+  config.min_support = source.common.min_support;
+
+  fa::cpu::lr::LongOccPolicyConfig occ_cfg;
+  occ_cfg.policy = mapping.long_occ_policy;
+  occ_cfg.primary_occ_cap = mapping.long_primary_occ_cap;
+  occ_cfg.platform_occ_cap = mapping.long_occ_cap;
+  config.max_vote_occ = fa::cpu::lr::effective_long_primary_occ_cap(occ_cfg);
+
+  if (!rna) {
+    config.vote_ratio = mapping.vote_admission_ratio;
+    const int pool_occ =
+        fa::cpu::lr::dna_chain_occ_thresholds(mapping).pool_gate_occ;
+    config.max_chain_occ = pool_occ <= 0 ? 0 : pool_occ;
+  }
+  config.q_occ_frac = mapping.query_occ_frac;
+  config.occ_dist = mapping.occ_dist;
+  if (!rna) {
+    config.max_query_seeds = source.common.max_query_seeds_per_strand;
+    config.query_tiles = mapping.query_tiles;
+  }
+  config.vote_diag_bin_width = mapping.vote_diag_bin_width;
+  if (!rna) {
+    config.vote_diag_slope_den = mapping.vote_diag_slope_den;
+    config.vote_diag_width_max = mapping.vote_diag_width_max;
+    config.max_cands = fa::cpu::lr::dna_chain_max_candidates(mapping);
+  }
+
+  // Alignment (DNA gap-fill row; splice/asm single row)
   config.dp_match = rna ? mapping.cigar_dp_match : mapping.fill_dp_match;
   config.dp_mismatch =
       rna ? mapping.cigar_dp_mismatch : mapping.fill_dp_mismatch;
@@ -205,44 +380,27 @@ Config to_public_config(const fa::cpu::options::ResolvedOptions& source,
                             : mapping.fill_dp_inversion_zdrop;
   config.dp_end_bonus = mapping.cigar_dp_tail_end_bonus;
   config.dp_min_score = mapping.cigar_dp_min_dp_max;
-  // On a splice preset -G sets both -r values; -1 where they still follow it,
-  // so a copy whose rna_max_intron is edited keeps following it.
-  config.dp_bw =
-      rna && mapping.cigar_dp_bw == rna->max_intron ? -1 : mapping.cigar_dp_bw;
-  config.dp_bw_long = rna && mapping.cigar_dp_bw_long == rna->max_intron
-                          ? -1
-                          : mapping.cigar_dp_bw_long;
+
+  // Splice
+  if (rna) {
+    config.rna_max_intron = rna->max_intron;
+    config.rna_strand_mode = rna_strand_mode_name(rna->strand_mode);
+    if (!rna->junction_bed.empty()) config.rna_junction_bed = rna->junction_bed;
+    config.rna_junction_bonus = rna->splice_junction_bonus;
+    config.vote_seed_spacing = rna->vote_seed_spacing;
+  }
+
+  // Output content
   config.cs = public_cs(source.common.cs);
   config.emit_md = source.common.emit_md;
   config.emit_eqx = source.common.emit_eqx;
-  config.rna_min_intron = rna ? rna->min_intron : 20;
-  config.rna_max_intron = rna ? rna->max_intron : 200000;
-  config.rna_strand_mode = rna ? rna->strand_mode : -1;
-  config.rna_junction_bed = rna ? rna->junction_bed : std::string{};
-  config.rna_junction_bonus = rna ? rna->splice_junction_bonus : -1;
-  config.rna_rival_pri_ratio = rna ? rna->rival_pri_ratio : -1.0;
-  config.rna_max_loci = rna ? rna->max_locus_chains : -1;
   return config;
-}
-
-std::unordered_map<std::string, std::string> genome_map(
-    const std::vector<std::pair<std::string, std::string>>& references) {
-  std::unordered_map<std::string, std::string> genome;
-  for (const auto& reference : references) {
-    if (!reference.second.empty())
-      genome.emplace(reference.first, reference.second);
-  }
-  return genome;
 }
 
 }  // namespace
 
 std::pair<int, int> preset_seeding(const std::string& preset) {
-  if (!fa::cpu::options::preset_is_valid(preset)) {
-    throw std::invalid_argument(
-        "flashalign: unknown preset: " + preset);
-  }
-  refuse_overlap_preset(preset);
+  validate_public_preset(preset);
   const fa::cpu::options::PresetSeeding seeding =
       fa::cpu::options::resolve_preset_seeding(preset);
   return {seeding.k, seeding.syncmer_s};
@@ -253,7 +411,6 @@ struct Index::Impl {
       : index(std::move(value)) {}
   std::shared_ptr<fa::cpu::SeedIndex> index;
   // Embedded reference for Index::sequence(), one code per base, unpacked on first use.
-  // Shared by every copy of the Index.
   std::mutex reference_mutex;
   bool reference_unpacked = false;
   std::vector<std::vector<std::uint8_t>> reference;
@@ -270,35 +427,60 @@ Index::Index(Index&&) noexcept = default;
 Index& Index::operator=(Index&&) noexcept = default;
 
 Index Index::load(const std::string& path) {
+  check_readable_file(path, "flashalign: cannot load index");
   fa::cpu::FaixLoadStatus status;
   auto index =
       std::make_shared<fa::cpu::SeedIndex>(
           fa::cpu::load_seed_index(path, &status));
-  if (index->empty())
+  if (index->empty()) {
     throw std::runtime_error(
         "flashalign: cannot load index " + path + ": " +
         fa::cpu::faix_load_error_message(status));
+  }
   return Index(std::make_shared<Impl>(std::move(index)));
 }
 
 Index Index::build(
     const std::vector<std::pair<std::string, std::string>>& references,
-    int k, int syncmer_s, int threads) {
-  std::vector<std::size_t> order(references.size());
-  for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+    int k, int syncmer_s, int threads, const std::string& preset) {
+  validate_index_params(k, syncmer_s, threads, preset);
+
+  std::unordered_set<std::string> seen;
+  seen.reserve(references.size());
+  std::vector<std::size_t> order;
+  order.reserve(references.size());
+  for (std::size_t i = 0; i < references.size(); ++i) {
+    if (references[i].second.empty()) continue;
+    if (references[i].first.empty()) {
+      throw std::invalid_argument(
+          "flashalign: reference contig name must be non-empty");
+    }
+    if (!seen.insert(references[i].first).second) {
+      throw std::invalid_argument(
+          "flashalign: duplicate reference contig name: " +
+          references[i].first);
+    }
+    order.push_back(i);
+  }
+  if (order.empty()) {
+    throw std::invalid_argument(
+        "flashalign: reference has no non-empty sequences");
+  }
   std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
     return references[lhs].first < references[rhs].first;
   });
   std::vector<std::string> names;
   std::vector<std::vector<std::uint8_t>> encoded;
+  names.reserve(order.size());
+  encoded.reserve(order.size());
   for (std::size_t i : order) {
-    if (references[i].second.empty()) continue;
     names.push_back(references[i].first);
     encoded.push_back(fa::cpu::encode_sequence_u8(references[i].second));
   }
   fa::cpu::FaixBuildConfig config;
   config.k = k;
   config.syncmer_s = syncmer_s;
+  config.preset = preset;
   config.build_threads =
       threads > 0 ? threads : fa::cpu::threading::default_thread_count();
   fa::cpu::FaixBuildStatus build_status;
@@ -316,13 +498,20 @@ Index Index::build(
 }
 
 Index Index::build_from_fasta(
-    const std::string& path, int k, int syncmer_s, int threads) {
+    const std::string& path, int k, int syncmer_s, int threads,
+    const std::string& preset) {
+  validate_index_params(k, syncmer_s, threads, preset);
+  check_readable_file(path, "flashalign: cannot open reference FASTA");
   if (fa::cpu::api::reference_kind(path) == fa::cpu::api::ReferenceKind::Index) {
     throw std::runtime_error(
         "flashalign: " + path + " is already a FlashAlign index; load it "
         "rather than build one from it");
   }
-  // The CLI's reader: plain or gzip input, or "-", uppercased.
+  if (fa::cpu::io::path_is_bam(path) || fa::cpu::io::path_is_cram(path) ||
+      is_sam_text_file(path)) {
+    throw std::runtime_error(
+        "flashalign: reference must be FASTA/FASTQ, not BAM/CRAM/SAM: " + path);
+  }
   fa::cpu::io::FastxReader reader(path);
   fa::cpu::io::FastxRecord record;
   std::vector<std::pair<std::string, std::string>> references;
@@ -334,19 +523,23 @@ Index Index::build_from_fasta(
     throw std::runtime_error(
         "flashalign: reference FASTA has no sequences: " + path);
   }
-  // build() sorts contigs by name, as the CLI does.
-  return build(references, k, syncmer_s, threads);
+  return build(references, k, syncmer_s, threads, preset);
 }
 
 bool Index::is_index_file(const std::string& path) {
-  // Reads only the header; an unopenable path is not an index.
   if (path.empty() || path == "-") return false;
   return fa::cpu::api::LongReadAligner::probe_index_header(path).is_index;
 }
 
 void Index::save(const std::string& path) const {
-  if (!impl_->index->save(path))
-    throw std::runtime_error("flashalign: failed to save seed index: " + path);
+  if (path.empty()) {
+    throw std::invalid_argument("flashalign: index save path must be non-empty");
+  }
+  errno = 0;
+  if (!impl_->index->save(path)) {
+    const int err = errno != 0 ? errno : EIO;
+    throw_errno(err, "flashalign: failed to save seed index: " + path);
+  }
 }
 int Index::k() const { return impl_->index->k(); }
 int Index::syncmer_s() const { return impl_->index->build_syncmer_s(); }
@@ -406,7 +599,6 @@ std::string Index::sequence(
   if (which >= impl_->reference.size()) return {};
   const std::vector<std::uint8_t>& contig = impl_->reference[which];
   const std::int64_t length = static_cast<std::int64_t>(contig.size());
-  // Clamped as mappy's Aligner.seq().
   const std::int64_t lo = start < 0 ? 0 : std::min(start, length);
   const std::int64_t hi = end < 0 ? length : std::min(end, length);
   if (lo >= hi) return {};
@@ -421,32 +613,33 @@ std::string Index::sequence(
 }
 
 struct Aligner::Impl {
-  // What config() reports: the resolved configuration, unaffected by a MapRequest.
+  // Resolved post-index configuration reported by config(), unaffected by per-call MapRequest.
   Config public_config;
-  // The Config the caller supplied. A MapRequest re-resolves from it with only cs and md
-  // replaced, and never changes it.
+  // The caller's Config. Per-call cs/MD re-resolves from it only when full_read_cigar flips.
   Config requested_config;
-  // k and s passed to the resolver at the last install.
   int index_k = -1;
   int index_s = -1;
+  bool suppress_secondary = false;
   fa::cpu::api::LongReadAligner aligner;
   std::unordered_map<std::string, std::int64_t> reference_lengths;
-  // Held shared while mapping with the installed cs/MD request, exclusive to change it.
   mutable std::shared_mutex request_mutex;
   CsMode installed_cs = CsMode::None;
   bool installed_md = false;
-  // A MapRequest with its unset fields taken from the configured Config.
+  bool installed_cigar = true;
+
   struct Demand {
     CsMode cs;
     bool md;
+    bool need_cigar;
   };
 
   Impl(Config public_view, Config requested, int k, int s,
-       fa::cpu::api::LongReadAligner value)
+       bool no_secondary, fa::cpu::api::LongReadAligner value)
       : public_config(std::move(public_view)),
         requested_config(std::move(requested)),
         index_k(k),
         index_s(s),
+        suppress_secondary(no_secondary),
         aligner(std::move(value)) {
     const auto names = aligner.chromosome_names();
     const auto lengths = aligner.chromosome_lengths();
@@ -454,61 +647,74 @@ struct Aligner::Impl {
       reference_lengths.emplace(names[i], lengths[i]);
     installed_cs = public_config.cs;
     installed_md = public_config.emit_md;
+    installed_cigar = public_config.full_read_cigar;
   }
 
-  // Sets target_len on every record and is_secondary on secondary hypotheses and their
-  // supplementary segments.
-  void annotate(Alignment& record, bool secondary) const {
+  void annotate(Alignment& record, bool secondary, bool drop_secondaries) const {
     record.is_secondary = secondary;
     if (!record.chromosome.empty()) {
       const auto found = reference_lengths.find(record.chromosome);
       record.target_len =
           found == reference_lengths.end() ? 0 : found->second;
     }
+    if (drop_secondaries) {
+      record.secondary.clear();
+    }
     for (Alignment& supplementary : record.supplementary)
-      annotate(supplementary, secondary);
+      annotate(supplementary, secondary, drop_secondaries);
     for (Alignment& alternative : record.secondary)
-      annotate(alternative, true);
+      annotate(alternative, true, false);
   }
 
   // Caller holds request_mutex, shared or exclusive.
   Demand effective(const MapRequest& request) const {
-    return {request.cs.value_or(requested_config.cs),
-            request.md.value_or(requested_config.emit_md)};
+    const CsMode cs = request.cs.value_or(requested_config.cs);
+    const bool md = request.md.value_or(requested_config.emit_md);
+    const bool need_cigar =
+        requested_config.full_read_cigar || cs != CsMode::None || md;
+    return {cs, md, need_cigar};
   }
 
   bool demand_installed(const Demand& demand) const {
-    return installed_cs == demand.cs && installed_md == demand.md;
+    return installed_cs == demand.cs && installed_md == demand.md &&
+           installed_cigar == demand.need_cigar;
   }
 
-  // Caller holds request_mutex exclusively. Reconfigures the engine for `demand` without
-  // changing requested_config or public_config.
+  // Caller holds request_mutex exclusively.
   void install_demand(const Demand& demand) {
     if (demand_installed(demand)) return;
-    Config next = requested_config;
-    next.cs = demand.cs;
-    next.emit_md = demand.md;
-    aligner.reconfigure(resolve_config(next, index_k, index_s));
+    if (installed_cigar == demand.need_cigar) {
+      // Fast O(1) toggle: does not re-parse junction BED or re-scan index occ.
+      aligner.update_cigar_replay(internal_cs(demand.cs), demand.md);
+    } else {
+      Config next = requested_config;
+      next.cs = demand.cs;
+      next.emit_md = demand.md;
+      aligner.reconfigure(resolve_config(next, index_k, index_s));
+    }
     installed_cs = demand.cs;
     installed_md = demand.md;
+    installed_cigar = demand.need_cigar;
   }
 
-  // `read_name_hash` is tie_name_hash() of the read name, or 0.
   Alignment map(const std::string& read, const MapRequest& request,
                 std::uint32_t read_name_hash) {
     Alignment result;
+    bool drop_secondaries = false;
     {
       std::shared_lock<std::shared_mutex> lock(request_mutex);
+      drop_secondaries = suppress_secondary;
       if (demand_installed(effective(request))) {
         result = aligner.align(read, read_name_hash);
       } else {
         lock.unlock();
         std::unique_lock<std::shared_mutex> write(request_mutex);
+        drop_secondaries = suppress_secondary;
         install_demand(effective(request));
         result = aligner.align(read, read_name_hash);
       }
     }
-    annotate(result, false);
+    annotate(result, false, drop_secondaries);
     return result;
   }
 };
@@ -518,26 +724,33 @@ Aligner::Aligner(Index index, Config config) {
     throw std::invalid_argument("flashalign: Aligner requires a non-empty index");
   const int index_k = index.impl_->index->k();
   const int index_s = index.impl_->index->build_syncmer_s();
+  const bool best_n_zero = config.best_n.has_value() && *config.best_n == 0;
   auto resolved = resolve_config(config, index_k, index_s);
   auto aligner = fa::cpu::api::LongReadAligner::from_shared_index(
       index.impl_->index, resolved);
+  // Read back from engine so max_vote_occ / max_chain_occ reflect post-index resolution.
+  const auto post_index = aligner.config();
   impl_ = std::make_unique<Impl>(
-      to_public_config(resolved, config.preset), config, index_k, index_s,
-      std::move(aligner));
+      to_public_config(post_index, config.preset, best_n_zero),
+      std::move(config), index_k, index_s, best_n_zero, std::move(aligner));
 }
 
 Aligner::Aligner(
     const std::vector<std::pair<std::string, std::string>>& references,
     Config config) {
   auto resolved = resolve_config(config);
-  fa::cpu::api::LongReadAligner aligner(
-      genome_map(references), resolved.index.k,
-      resolved.common.min_support, resolved.index.syncmer_s,
-      resolved.index.syncmer_downsample, resolved.common.num_threads);
-  aligner.reconfigure(resolved);
+  Index index = Index::build(references, resolved.index.k,
+                             resolved.index.syncmer_s,
+                             resolved.common.num_threads, config.preset);
+  const int index_k = index.k();
+  const int index_s = index.syncmer_s();
+  const bool best_n_zero = config.best_n.has_value() && *config.best_n == 0;
+  auto aligner = fa::cpu::api::LongReadAligner::from_shared_index(
+      index.impl_->index, resolved);
+  const auto post_index = aligner.config();
   impl_ = std::make_unique<Impl>(
-      to_public_config(resolved, config.preset), config, -1, -1,
-      std::move(aligner));
+      to_public_config(post_index, config.preset, best_n_zero),
+      std::move(config), index_k, index_s, best_n_zero, std::move(aligner));
 }
 
 Aligner::~Aligner() = default;
@@ -549,73 +762,146 @@ Alignment Aligner::map(const std::string& read) const {
 }
 std::vector<Alignment> Aligner::map_batch(
     const std::vector<std::string>& reads) const {
-  return map_batch(reads, MapRequest{});
+  return map_batch(reads, MapRequest{}, nullptr);
 }
 
 Alignment Aligner::map(
     const std::string& read, const MapRequest& request) const {
-  // No name, as minimap2 without a qname.
-  return impl_->map(read, request, 0);
+  const std::uint32_t hash =
+      request.name ? fa::cpu::lr::tie_name_hash(*request.name) : 0u;
+  return impl_->map(read, request, hash);
 }
 
 std::vector<Alignment> Aligner::map_batch(
     const std::vector<std::string>& reads,
-    const MapRequest& request) const {
+    const MapRequest& request,
+    const std::vector<std::string>* names) const {
+  std::vector<std::uint32_t> hashes;
+  if (names != nullptr) {
+    if (names->size() != reads.size()) {
+      throw std::invalid_argument(
+          "flashalign: names length (" + std::to_string(names->size()) +
+          ") must match seqs length (" + std::to_string(reads.size()) + ")");
+    }
+    hashes.reserve(names->size());
+    for (const std::string& name : *names) {
+      hashes.push_back(fa::cpu::lr::tie_name_hash(name));
+    }
+  }
+  const std::vector<std::uint32_t>* hash_ptr =
+      names != nullptr ? &hashes : nullptr;
   std::vector<Alignment> results;
+  bool drop_secondaries = false;
   {
     std::shared_lock<std::shared_mutex> lock(impl_->request_mutex);
+    drop_secondaries = impl_->suppress_secondary;
     if (impl_->demand_installed(impl_->effective(request))) {
-      results = impl_->aligner.align_batch(reads);
+      results = impl_->aligner.align_batch(reads, hash_ptr);
     } else {
       lock.unlock();
       std::unique_lock<std::shared_mutex> write(impl_->request_mutex);
+      drop_secondaries = impl_->suppress_secondary;
       impl_->install_demand(impl_->effective(request));
-      results = impl_->aligner.align_batch(reads);
+      results = impl_->aligner.align_batch(reads, hash_ptr);
     }
   }
-  for (Alignment& result : results) impl_->annotate(result, false);
+  for (Alignment& result : results)
+    impl_->annotate(result, false, drop_secondaries);
   return results;
 }
 
 std::string Aligner::paf(
     const std::string& name, const std::string& read,
-    bool with_cigar) const {
-  // The name seeds the tie-break as in the CLI, so the rows match the CLI's for that read.
-  Alignment result =
-      impl_->map(read, MapRequest{}, fa::cpu::lr::tie_name_hash(name));
+    std::optional<bool> with_cigar, bool emit_secondary) const {
+  validate_paf_query_name(name);
+  bool use_cigar = false;
+  bool allow_secondary = false;
+  Alignment result;
+  {
+    std::shared_lock<std::shared_mutex> lock(impl_->request_mutex);
+    const bool configured_cigar = impl_->public_config.full_read_cigar;
+    if (with_cigar.has_value() && *with_cigar != configured_cigar) {
+      if (*with_cigar) {
+        throw std::invalid_argument(
+            "flashalign: paf(cigar=True) requires Config(full_read_cigar=True)");
+      }
+      throw std::invalid_argument(
+          "flashalign: paf(cigar=False) requires Config(full_read_cigar=False); "
+          "omit cigar= to follow Config.full_read_cigar");
+    }
+    use_cigar = configured_cigar;
+    allow_secondary = emit_secondary && !impl_->suppress_secondary;
+    const MapRequest empty_req{};
+    if (impl_->demand_installed(impl_->effective(empty_req))) {
+      result = impl_->aligner.align(read, fa::cpu::lr::tie_name_hash(name));
+    } else {
+      lock.unlock();
+      std::unique_lock<std::shared_mutex> write(impl_->request_mutex);
+      const bool cur_cigar = impl_->public_config.full_read_cigar;
+      if (with_cigar.has_value() && *with_cigar != cur_cigar) {
+        throw std::invalid_argument(
+            "flashalign: paf() cigar flag does not match Config.full_read_cigar");
+      }
+      use_cigar = cur_cigar;
+      allow_secondary = emit_secondary && !impl_->suppress_secondary;
+      impl_->install_demand(impl_->effective(empty_req));
+      result = impl_->aligner.align(read, fa::cpu::lr::tie_name_hash(name));
+    }
+  }
   if (!result.mapped()) return {};
   fa::cpu::io::FastxRecord record;
   record.name = name;
   record.seq = read;
   std::ostringstream output;
   fa::cpu::output::write_paf_record(
-      output, record, result, impl_->reference_lengths, with_cigar);
+      output, record, result, impl_->reference_lengths, use_cigar);
   for (const auto& supplementary : result.supplementary) {
     if (!supplementary.mapped()) continue;
     fa::cpu::output::write_paf_record(
-        output, record, supplementary, impl_->reference_lengths, with_cigar,
+        output, record, supplementary, impl_->reference_lengths, use_cigar,
         fa::cpu::output::EmittedRole::Supplementary);
   }
-  // No secondary rows, as in the CLI's default output.
+  if (allow_secondary) {
+    for (const auto& secondary : result.secondary) {
+      if (!secondary.mapped()) continue;
+      fa::cpu::output::write_paf_record(
+          output, record, secondary, impl_->reference_lengths, use_cigar,
+          fa::cpu::output::EmittedRole::Secondary);
+      for (const auto& supplementary : secondary.supplementary) {
+        if (!supplementary.mapped()) continue;
+        fa::cpu::output::write_paf_record(
+            output, record, supplementary, impl_->reference_lengths, use_cigar,
+            fa::cpu::output::EmittedRole::SecondarySupplementary);
+      }
+    }
+  }
   return output.str();
 }
+
 Config Aligner::config() const {
   std::shared_lock<std::shared_mutex> lock(impl_->request_mutex);
   return impl_->public_config;
 }
+
 void Aligner::reconfigure(Config config) {
   std::unique_lock<std::shared_mutex> lock(impl_->request_mutex);
   const int index_k = impl_->aligner.config().index.k;
   const int index_s = impl_->aligner.get_index_syncmer_s();
+  const bool best_n_zero = config.best_n.has_value() && *config.best_n == 0;
   auto resolved = resolve_config(config, index_k, index_s);
   impl_->aligner.reconfigure(resolved);
-  impl_->requested_config = config;
+  const auto post_index = impl_->aligner.config();
+  impl_->requested_config = std::move(config);
   impl_->index_k = index_k;
   impl_->index_s = index_s;
-  impl_->public_config = to_public_config(resolved, config.preset);
+  impl_->suppress_secondary = best_n_zero;
+  impl_->public_config =
+      to_public_config(post_index, impl_->requested_config.preset, best_n_zero);
   impl_->installed_cs = impl_->public_config.cs;
   impl_->installed_md = impl_->public_config.emit_md;
+  impl_->installed_cigar = impl_->public_config.full_read_cigar;
 }
+
 std::vector<std::string> Aligner::reference_names() const {
   return impl_->aligner.chromosome_names();
 }
@@ -626,30 +912,33 @@ std::vector<std::int64_t> Aligner::reference_lengths() const {
 }  // namespace flashalign
 
 /**** fastx ****/
-// The public FASTA/FASTQ reader and revcomp(). The reader drives the io layer's kseq
-// directly, rather than io::FastxReader, because it also returns the comment.
+// The public FASTA/FASTQ reader over io::FastxReader, and revcomp().
 
 namespace flashalign {
 
 struct FastxReader::Impl {
   std::string path;
-  std::unique_ptr<fa::cpu::io::ByteSource> source;
-  fa::cpu::io::kseq_t* ks = nullptr;
+  mutable std::mutex mutex;
+  std::unique_ptr<fa::cpu::io::FastxReader> reader;
+  bool is_closed = false;
 
   explicit Impl(const std::string& value) : path(value) {
-    // Throws std::runtime_error when the path cannot be opened.
-    source = fa::cpu::io::make_byte_source(path);
-    ks = fa::cpu::io::kseq_init(source.get());
-    if (ks == nullptr)
-      throw std::runtime_error("failed to open FASTA/FASTQ: " + path);
+    check_readable_file(path, "flashalign: failed to open FASTA/FASTQ");
+    if (fa::cpu::io::path_is_bam(path)) {
+      throw std::runtime_error(
+          "flashalign: fastx_read does not read BAM files: " + path);
+    }
+    if (fa::cpu::io::path_is_cram(path)) {
+      throw std::runtime_error(
+          "flashalign: fastx_read does not read CRAM files: " + path);
+    }
+    if (is_sam_text_file(path)) {
+      throw std::runtime_error(
+          "flashalign: fastx_read does not read SAM text files: " + path);
+    }
+    reader = std::make_unique<fa::cpu::io::FastxReader>(
+        path, nullptr, /*keep_comment=*/true);
   }
-  ~Impl() {
-    if (ks != nullptr) fa::cpu::io::kseq_destroy(ks);
-    // kseq does not own the ByteSource.
-    source.reset();
-  }
-  Impl(const Impl&) = delete;
-  Impl& operator=(const Impl&) = delete;
 };
 
 FastxReader::FastxReader(const std::string& path)
@@ -659,32 +948,36 @@ FastxReader::FastxReader(FastxReader&&) noexcept = default;
 FastxReader& FastxReader::operator=(FastxReader&&) noexcept = default;
 
 bool FastxReader::next(FastxRecord& out) {
-  if (impl_ == nullptr || impl_->ks == nullptr) return false;
-  const std::int64_t length =
-      fa::cpu::io::read_whole_record(impl_->ks, *impl_->source);
-  if (length >= 0) {
-    const fa::cpu::io::kseq_t* record = impl_->ks;
-    out.name.assign(record->name.s, record->name.l);
-    if (record->comment.l != 0)
-      out.comment.assign(record->comment.s, record->comment.l);
-    else
-      out.comment.clear();
-    out.seq.assign(record->seq.s, record->seq.l);
-    if (record->qual.l != 0)
-      out.qual.assign(record->qual.s, record->qual.l);
-    else
-      out.qual.clear();
-    // Uppercase, as the io reader does, so soft-masked bases match the index.
-    fa::cpu::io::uppercase_inplace(out.seq);
-    return true;
+  if (impl_ == nullptr) return false;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->is_closed) {
+    throw std::invalid_argument("flashalign: I/O operation on closed FastxReader");
   }
-  if (length == -3)
-    throw std::runtime_error("error reading FASTA/FASTQ: " + impl_->path);
-  if (length == -2) {
-    throw std::runtime_error(
-        "truncated FASTQ or qual/seq length mismatch in " + impl_->path);
+  if (!impl_->reader) return false;
+  fa::cpu::io::FastxRecord rec;
+  const bool got = impl_->reader->next(rec);
+  if (!got) {
+    impl_->reader.reset();
+    return false;
   }
-  return false;  // length == -1: end of file.
+  out.name = std::move(rec.name);
+  out.comment = std::move(rec.comment);
+  out.seq = std::move(rec.seq);
+  out.qual = std::move(rec.qual);
+  return true;
+}
+
+void FastxReader::close() {
+  if (impl_ == nullptr) return;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->reader.reset();
+  impl_->is_closed = true;
+}
+
+bool FastxReader::closed() const {
+  if (impl_ == nullptr) return true;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->is_closed;
 }
 
 namespace {

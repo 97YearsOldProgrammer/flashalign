@@ -65,6 +65,7 @@ public:
 
   const ::fa::cpu::options::ResolvedOptions& config() const;
   void reconfigure(const ::fa::cpu::options::ResolvedOptions& config);
+  void update_cigar_replay(::fa::cpu::options::CsMode cs, bool emit_md);
   // Builds the index over `genome`. With `packed_reference` (the DNA presets) the bases
   // are packed into the index as a .faix holds them and the unpacked copy is freed; the
   // DNA context unpacks each region's window.
@@ -260,6 +261,7 @@ private:
   // Unused in DNA mode.
   void compose_rna_runtime(
                            const ::fa::cpu::options::ResolvedOptions& config,
+                           const std::vector<std::vector<uint8_t>>& ref_encs,
                            rna::Context &next_rna_ctx,
                            LongReadSeedContext &next_rna_seed_ctx) const;
 
@@ -342,6 +344,8 @@ private:
   std::vector<int64_t> chr_lengths_;
   // The constructors' packed_reference: the DNA context reads the bases from the index.
   bool packed_reference_ = false;
+  // Set by from_shared_index(); install_config() unpacks or checks reference bases.
+  bool shared_index_ = false;
   // bind_dual_order(); read-only while mapping.
   std::vector<int> dual_order_;
   std::vector<int> dual_contig_rank_;

@@ -18,6 +18,43 @@
 
 namespace nb = nanobind;
 
+std::vector<std::pair<std::string, std::string>>
+extract_named_sequences(nb::handle obj) {
+  std::vector<std::pair<std::string, std::string>> out;
+  if (nb::isinstance<nb::dict>(obj) || nb::hasattr(obj, "items")) {
+    nb::object items = obj.attr("items")();
+    for (nb::handle item : items) {
+      nb::tuple pair = nb::cast<nb::tuple>(item);
+      if (pair.size() != 2) {
+        throw nb::type_error(
+            "flashalign: sequences mapping items must be (name, seq) pairs");
+      }
+      out.emplace_back(nb::cast<std::string>(pair[0]),
+                       nb::cast<std::string>(pair[1]));
+    }
+    return out;
+  }
+  if (nb::isinstance<nb::str>(obj) || nb::isinstance<nb::bytes>(obj)) {
+    throw nb::type_error(
+        "flashalign: sequences must be a Mapping[str, str] or "
+        "Sequence[tuple[str, str]]");
+  }
+  for (nb::handle item : obj) {
+    if (nb::isinstance<nb::str>(item) || nb::isinstance<nb::bytes>(item)) {
+      throw nb::type_error(
+          "flashalign: sequences must be (name, seq) pairs of strings");
+    }
+    nb::sequence pair = nb::cast<nb::sequence>(item);
+    if (nb::len(pair) != 2) {
+      throw nb::type_error(
+          "flashalign: sequences items must be (name, seq) pairs");
+    }
+    out.emplace_back(nb::cast<std::string>(pair[0]),
+                     nb::cast<std::string>(pair[1]));
+  }
+  return out;
+}
+
 namespace {
 
 std::optional<std::string> index_sequence(const flashalign::Index& index,
@@ -27,7 +64,6 @@ std::optional<std::string> index_sequence(const flashalign::Index& index,
   try {
     return index.sequence(name, start, end);
   } catch (const std::out_of_range&) {
-    // As mappy's Aligner.seq(): None for an unknown contig.
     return std::nullopt;
   }
 }
@@ -44,46 +80,50 @@ void bind_index(nb::module_& module) {
       "\n"
       "    idx = fa.Index.load('ref.faix')       # a .faix written by the CLI\n"
       "    idx = fa.Index.build_from_fasta('ref.fa', "
-      "*fa.preset_seeding('lr'))\n"
+      "*fa.preset_seeding('lr:hq'), preset='lr:hq')\n"
       "\n"
       "k and syncmer_s are fixed when the index is built, and mapping always\n"
-      "uses the index's pair, never a preset's.")
+      "uses the index's pair.")
       .def_static(
           "load",
           [](const std::filesystem::path& path) {
             return flashalign::Index::load(path.string());
           },
           nb::arg("path"), nb::call_guard<nb::gil_scoped_release>(),
-          "Load a .faix seed index written by `flashalign index`.")
+          "Load a .faix seed index written by `flashalign index` or save().")
       .def_static(
           "build",
-          [](const std::vector<std::pair<std::string, std::string>>& sequences,
-             int k, int syncmer_s, int threads) {
-            return flashalign::Index::build(sequences, k, syncmer_s, threads);
+          [](nb::handle sequences, int k, int syncmer_s, int threads,
+             const std::string& preset) {
+            auto pairs = extract_named_sequences(sequences);
+            nb::gil_scoped_release release;
+            return flashalign::Index::build(pairs, k, syncmer_s, threads,
+                                            preset);
           },
           nb::arg("sequences"), nb::arg("k") = 21, nb::arg("syncmer_s") = 9,
-          nb::arg("threads") = 0,
-          nb::call_guard<nb::gil_scoped_release>(),
-          "Build an index from [(name, seq), ...], embedding the reference.\n"
+          nb::arg("threads") = 0, nb::kw_only(), nb::arg("preset") = "",
+          nb::sig("def build(sequences: collections.abc.Mapping[str, str] | "
+                  "collections.abc.Sequence[tuple[str, str]], k: int = 21, "
+                  "syncmer_s: int = 9, threads: int = 0, *, "
+                  "preset: str = '') -> Index"),
+          "Build an index from a {name: seq} mapping or [(name, seq), ...].\n"
           "\n"
-          "Contigs are sorted by name, as the CLI sorts them, so the\n"
-          "alignments match the CLI's; empty sequences are skipped. The index\n"
-          "records no preset name.")
+          "Contigs are sorted by name as the CLI sorts them; empty sequences\n"
+          "are skipped, and duplicate or empty contig names raise ValueError.")
       .def_static(
           "build_from_fasta",
           [](const std::filesystem::path& path, int k, int syncmer_s,
-             int threads) {
-            return flashalign::Index::build_from_fasta(path.string(), k,
-                                                       syncmer_s, threads);
+             int threads, const std::string& preset) {
+            return flashalign::Index::build_from_fasta(
+                path.string(), k, syncmer_s, threads, preset);
           },
           nb::arg("path"), nb::arg("k") = 21, nb::arg("syncmer_s") = 9,
-          nb::arg("threads") = 0,
+          nb::arg("threads") = 0, nb::kw_only(), nb::arg("preset") = "",
           nb::call_guard<nb::gil_scoped_release>(),
           "Build an index from a reference FASTA on disk.\n"
           "\n"
           "Plain, gzip or bgzf, or '-' for stdin, read with the CLI's reader.\n"
-          "Pass *preset_seeding(name) for k and syncmer_s if the aligner will\n"
-          "run under a preset other than 'lr'.")
+          "Pass *preset_seeding(name), preset=name for presets other than 'lr'.")
       .def_static(
           "is_index_file",
           [](const std::filesystem::path& path) {
@@ -92,9 +132,8 @@ void bind_index(nb::module_& module) {
           nb::arg("path"), nb::call_guard<nb::gil_scoped_release>(),
           "Is this path a .faix seed index?\n"
           "\n"
-          "Decided from the file header, not the name, as `flashalign align`\n"
-          "decides. False, never an exception, for '-', for a path that\n"
-          "cannot be opened and for a file that is not a .faix.")
+          "Decided from the file header, not the name. False, never an\n"
+          "exception, for '-', an unopenable path, or a non-.faix file.")
       .def(
           "save",
           [](const flashalign::Index& self, const std::filesystem::path& path) {
@@ -108,30 +147,19 @@ void bind_index(nb::module_& module) {
            "contig.\n"
            "\n"
            "Uppercase, with every non-ACGT base as 'N'. end=-1 means the\n"
-           "contig end, and the range is clamped like mappy's Aligner.seq():\n"
-           "start<0 becomes 0, end past the contig becomes its length, and\n"
-           "start>=end gives ''.\n"
-           "\n"
-           "The first call unpacks the whole reference at one byte per base\n"
-           "(about 3 GB for a human genome) and caches it on the index; later\n"
-           "calls only copy.")
+           "contig end, clamped like mappy's Aligner.seq().")
       .def_prop_ro("k", &flashalign::Index::k,
                    "Seed k-mer length this index was built with.")
       .def_prop_ro("syncmer_s", &flashalign::Index::syncmer_s,
                    "Closed-syncmer s this index was built with.")
       .def_prop_ro("has_reference", &flashalign::Index::has_reference,
-                   "True when the index embeds its reference (seq() needs it).")
+                   "True when the index embeds its reference.")
       .def_prop_ro("memory_mb", &flashalign::Index::memory_megabytes,
                    "Memory held by the index, in megabytes.")
       .def_prop_ro("total_bp", &flashalign::Index::total_bases,
                    "Total reference bases indexed.")
       .def_prop_ro("preset", &flashalign::Index::preset,
-                   "The preset name the .faix header records, or ''.\n"
-                   "\n"
-                   "`flashalign index -x NAME` records it and\n"
-                   "`flashalign align ref.faix reads.fq` maps under it. An\n"
-                   "index built here records none, and Aligner then uses\n"
-                   "'lr' unless a preset is given.")
+                   "The preset name the .faix header records, or ''.")
       .def_prop_ro("seq_names", &flashalign::Index::reference_names,
                    "Contig names, in index order (sorted by name).")
       .def_prop_ro("seq_lengths", &flashalign::Index::reference_lengths,

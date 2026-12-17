@@ -143,6 +143,7 @@ public:
 
   ResolvedOptions config() const;
   void reconfigure(const ResolvedOptions& config);
+  void update_cigar_replay(::fa::cpu::options::CsMode cs, bool emit_md);
 
   int get_index_syncmer_s() const;
   // LongReadEngine::dna_read_geometry, dna_chain_geometry.

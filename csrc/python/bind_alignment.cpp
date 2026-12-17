@@ -83,6 +83,14 @@ int trans_strand_of(const flashalign::Alignment& record) {
   return 0;
 }
 
+char paf_type_of(const flashalign::Alignment& record) {
+  if (record.origin == flashalign::AlignmentOrigin::DnaLocalInversion)
+    return record.is_primary() ? 'I' : 'i';
+  if (record.origin == flashalign::AlignmentOrigin::DnaAllChains)
+    return 'S';
+  return record.is_primary() ? 'P' : 'S';
+}
+
 } // namespace
 
 std::vector<Hit> flatten_hits(flashalign::Alignment record) {
@@ -176,6 +184,25 @@ void bind_alignment(nb::module_& module) {
           "is_supplementary", [](const Hit& hit) { return hit.supplementary; },
           "True for a supplementary segment of the record before it.")
       .def_prop_ro(
+          "is_inversion",
+          [](const Hit& hit) {
+            return hit.record.origin ==
+                   flashalign::AlignmentOrigin::DnaLocalInversion;
+          },
+          "True for a DNA local-inversion record (PAF tp:A:I / tp:A:i).")
+      .def_prop_ro(
+          "chain_anchors",
+          [](const Hit& hit) { return hit.record.chain_anchors; },
+          "Anchors on the record's chain (cm:i), or -1 when unavailable.")
+      .def_prop_ro(
+          "chain_score",
+          [](const Hit& hit) { return hit.record.chain_score; },
+          "Score of the record's chain (s1:i), or -1 when unavailable.")
+      .def_prop_ro(
+          "secondary_chain_score",
+          [](const Hit& hit) { return hit.record.secondary_chain_score; },
+          "Best competing chain score (s2:i), or -1 when unavailable.")
+      .def_prop_ro(
           "identity", [](const Hit& hit) { return hit.record.identity(); },
           "mlen / blen, or 0.0 without a base-level alignment.")
       .def_prop_ro(
@@ -208,14 +235,7 @@ void bind_alignment(nb::module_& module) {
           },
           "Rival placement hypotheses, on the primary only.\n"
           "\n"
-          "Not records of their own: the CLI writes secondary rows only under\n"
-          "--secondary yes, and map() never returns them. With a CIGAR they\n"
-          "are the realized rivals the MAPQ was priced against; in DNA\n"
-          "map-only they are the secondaries -N keeps, projected from their\n"
-          "whole chains after the primaries are priced, which the MAPQ never\n"
-          "saw. Each rival is flattened like the primary (the rival, then its\n"
-          "supplementary segments). Empty on a supplementary Hit and on a\n"
-          "rival.")
+          "Empty when best_n=0, on a supplementary Hit, and on a rival.")
       .def(
           "__str__",
           [](const Hit& hit) {
@@ -225,13 +245,16 @@ void bind_alignment(nb::module_& module) {
                 << (record.is_reverse ? '-' : '+') << '\t' << record.chromosome
                 << '\t' << record.target_len << '\t' << record.pos << '\t'
                 << record.target_end << '\t' << record.matches << '\t'
-                << record.block_len << '\t' << record.mapq << '\t'
-                << (record.is_primary() ? "tp:A:P" : "tp:A:S") << '\t';
+                << record.block_len << '\t' << record.mapq << "\ttp:A:"
+                << paf_type_of(record);
             const int strand = trans_strand_of(record);
-            out << (strand > 0   ? "ts:A:+"
-                    : strand < 0 ? "ts:A:-"
-                                 : "ts:A:.")
-                << "\tcg:Z:" << clipped_cigar(record.cigar);
+            if (strand > 0)
+              out << "\tts:A:+";
+            else if (strand < 0)
+              out << "\tts:A:-";
+            const std::string paf_cigar = clipped_cigar(record.cigar);
+            if (!paf_cigar.empty())
+              out << "\tcg:Z:" << paf_cigar;
             if (!record.cs.empty())
               out << "\tcs:Z:" << record.cs;
             if (!record.md.empty())
@@ -240,9 +263,9 @@ void bind_alignment(nb::module_& module) {
           },
           "mappy's line: the PAF row without its first two columns.\n"
           "\n"
-          "q_st q_en strand ctg ctg_len r_st r_en mlen blen mapq tp:A ts:A\n"
-          "cg:Z [cs:Z] [MD:Z], tab-separated. Aligner.paf() gives the full\n"
-          "PAF row, query name and length included.")
+          "q_st q_en strand ctg ctg_len r_st r_en mlen blen mapq tp:A\n"
+          "[ts:A] [cg:Z] [cs:Z] [MD:Z], tab-separated. Aligner.paf() gives\n"
+          "the full CLI PAF row.")
       .def(
           "__repr__",
           [](const Hit& hit) {

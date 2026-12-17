@@ -11,18 +11,30 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 namespace nb = nanobind;
 
 namespace {
 
-// Maps std::out_of_range to KeyError and file-open failures to FileNotFoundError. Registered
-// last, so nanobind tries it first; anything rethrown goes to the default translator.
+// Maps std::system_error errno codes to OSError subclasses (FileNotFoundError,
+// IsADirectoryError, PermissionError, ...), std::out_of_range to KeyError, and
+// legacy "failed to open" runtime errors to FileNotFoundError.
 void translate_exception(const std::exception_ptr& error, void*) {
   try {
     std::rethrow_exception(error);
+  } catch (const std::system_error& e) {
+    if (e.code().category() == std::generic_category() ||
+        e.code().category() == std::system_category()) {
+      PyObject* args = Py_BuildValue("(is)", e.code().value(), e.what());
+      if (args != nullptr) {
+        PyErr_SetObject(PyExc_OSError, args);
+        Py_DECREF(args);
+        return;
+      }
+    }
+    throw;
   } catch (const std::out_of_range& e) {
-    // An unknown name: a lookup by key, so not IndexError.
     PyErr_SetString(PyExc_KeyError, e.what());
   } catch (const std::runtime_error& e) {
     const std::string message = e.what();
@@ -68,8 +80,7 @@ NB_MODULE(_flashalign, module) {
       "\n"
       "Mapping always uses the index's own seeding, so an index built with\n"
       "Index.build_from_fasta for a preset other than 'lr' needs this pair.\n"
-      "ValueError for an unknown preset, and for 'ava-ont' and 'ava-hifi',\n"
-      "which the binding refuses.");
+      "Raises ValueError for an unknown or unsupported preset.");
 
   nb::register_exception_translator(translate_exception);
 }
