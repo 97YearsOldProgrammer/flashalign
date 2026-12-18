@@ -10,8 +10,8 @@
 #include <utility>
 #include <vector>
 
-// The wide exact arm: AVX-512F lanes on x86-64 (a per-function target attribute, entered
-// only when the CPU reports the feature) or NEON on AArch64. Other targets use ExactArm.
+// Assembly and overlap can use the vector tree on AVX-512F or NEON.
+// On x86, check CPU support before entering AVX-512F functions.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define FA_DENSE_EXACT_WIDE 1
@@ -165,8 +165,7 @@ struct HotRun {
   int32_t upper;
 };
 
-// Exact-arm tree node (see chain.h), one per run (a leaf) and one per split. The
-// aggregates cover the node's scored runs. 64 bytes, one cache line.
+// Portable tree. Aggregates cover only runs already scored.
 struct ExactNode {
   int32_t left;
   int32_t right;
@@ -198,9 +197,7 @@ struct ExactBuild {
   int32_t depth;
 };
 
-// The wide exact arm's records: 16-ary tree nodes that hold their children's aggregates in
-// SoA lanes, and leaf blocks of up to 16 runs, so one vector pass bounds a node's children
-// or prices a block's runs.
+// A block holds up to 16 child bounds or run records.
 #if FA_DENSE_EXACT_WIDE
 
 constexpr int32_t kWideLanes = 16;
@@ -471,7 +468,6 @@ template <class Prices> struct Search {
   // After 32 spatial cuts, median partitions take at most 30 more.
   Root roots[64];
   int depth = 0;
-  int64_t bounds = 0, steps = 0;
   Point b;
   int carry, parent, low;
   int64_t tilt;
@@ -487,7 +483,6 @@ template <class Prices> struct Search {
   }
 
   void offer(int i) {
-    ++steps;
     const auto& a = pts[i];
     if (!better(a.score, a.id) || a.q >= b.q || a.r >= b.r || a.Q >= b.Q ||
         a.R >= b.R || a.Q < low)
@@ -503,7 +498,6 @@ template <class Prices> struct Search {
   }
 
   int bound(const Node& a) {
-    ++bounds;
     if (a.q >= b.q || a.r >= b.r || a.Q >= b.Q || a.R >= b.R || a.max_Q < low ||
         !better(a.upper, a.last))
       return -1;
@@ -710,17 +704,16 @@ struct DenseChainScratch {
   std::vector<int32_t> marks;
   std::vector<std::pair<int32_t, int64_t>> ranked_ends;
   std::vector<int32_t> links;
-  // The exact arm's tree and stacks; empty unless a pool takes that arm.
+  // Portable tree and stacks.
   std::vector<ExactNode> exact_tree;
   std::vector<int32_t> exact_ids;
   std::vector<int32_t> exact_leaf;
   std::vector<ExactVisit> exact_stack;
   std::vector<ExactBuild> exact_build;
-  // End diagonal -> the largest run index activated on it: the exact arm's search seed.
+  // Both trees seed the search with the last run on the target diagonal.
   ::fa::cpu::lr::FlatInt64Map<int32_t> exact_diag_last;
 #if FA_DENSE_EXACT_WIDE
-  // The wide arm's tree, leaf blocks, build records and stack (exact_diag_last is shared),
-  // and the last (gap, bw) whose drift was checked for monotonicity, with the verdict.
+  // Vector tree and cached drift monotonicity for the last (gap, bw).
   std::vector<WideNode> wide_nodes;
   std::vector<WideLeaf> wide_leaves;
   std::vector<int32_t> wide_run_leaf;
@@ -803,9 +796,9 @@ dense_collapse_runs_stream(const std::vector<Anchor>& pool, int32_t span,
   return runs;
 }
 
-// The portable exact arm (see chain.h): a static binary k-d tree over the runs,
-// aggregates over the scored ones, and a branch-and-bound descent per successor that
-// prices the leaves it reaches with dense_step.
+// Branch and bound over a binary k-d tree. Bound gain at the smallest
+// possible overlap and drift at the nearest diagonal. On a score tie,
+// only a later predecessor can displace the current one.
 class ExactArm {
 public:
   ExactArm(const std::vector<HotRun>& hot, const DenseChainParams& params,
@@ -917,7 +910,6 @@ public:
     // Descend into the better child and stack the other. A child already blocked is never
     // stacked, since the incumbent only improves.
     stack_.clear();
-    ++nodes_;
     ExactVisit visit{upper(0, b), 0};
     if (blocked(visit.bound, 0))
       return;
@@ -929,9 +921,7 @@ public:
         // The higher bound first; on a tie, the larger max index.
         int32_t first = n.left;
         int32_t second = n.right;
-        ++nodes_;
         int64_t first_bound = upper(first, b);
-        ++nodes_;
         int64_t second_bound = upper(second, b);
         if (first_bound < second_bound ||
             (first_bound == second_bound &&
@@ -959,9 +949,6 @@ public:
     }
   }
 
-  int64_t nodes() const { return nodes_; }
-  int64_t steps() const { return steps_; }
-
 private:
   static constexpr int64_t kImpossible = INT64_MIN;
 
@@ -970,7 +957,6 @@ private:
   // the fresh start.
   void elect(const HotRun& b, int32_t candidate, int32_t& best_score,
              int32_t& best_predecessor) {
-    ++steps_;
     const HotRun& a = hot_[static_cast<size_t>(candidate)];
     const int32_t step = dense_step(b, a, params_);
     if (step == kNegInf)
@@ -1066,8 +1052,6 @@ private:
   ::fa::cpu::lr::FlatInt64Map<int32_t>& diag_last_;
   const int32_t count_;
   const int64_t reach_;
-  int64_t nodes_ = 0;
-  int64_t steps_ = 0;
 };
 
 #if FA_DENSE_EXACT_WIDE
@@ -1444,12 +1428,6 @@ public:
     }
   }
 
-  // Lane bounds computed (16 per pass) and dense_step calls, the wide arm's
-  // reading of DenseRunResult::exact_nodes and exact_steps.
-  int64_t bounds() const { return bounds_; }
-  int64_t steps() const { return steps_; }
-  bool log_term() const { return log_term_; }
-
 private:
   // dense_step's drift at dd with no skip term, in its float order. The bound charges it at
   // a node's smallest dd, which is sound only if it is non-decreasing in dd; drift_monotone
@@ -1525,7 +1503,6 @@ private:
   // As ExactArm::elect.
   void elect(const HotRun& b, int32_t candidate, int32_t& best_score,
              int32_t& best_predecessor) {
-    ++steps_;
     const HotRun& a = hot_[static_cast<size_t>(candidate)];
     const int32_t step = dense_step(b, a, params_);
     if (step == kNegInf)
@@ -1544,7 +1521,6 @@ private:
 #if FA_DENSE_EXACT_WIDE_NEON
   FA_WIDE_TARGET void expand(int32_t node, const HotRun& b, int32_t best_score,
                              int32_t best_predecessor) {
-    bounds_ += kWideLanes;
     const WideNode& n = tree_[static_cast<size_t>(node)];
     const int32_t d_b = b.r_begin - b.q_begin;
     const int32_t reach_floor = static_cast<int32_t>(
@@ -1654,7 +1630,6 @@ private:
 #else
   FA_WIDE_TARGET void expand(int32_t node, const HotRun& b, int32_t best_score,
                              int32_t best_predecessor) {
-    bounds_ += kWideLanes;
     const WideNode& n = tree_[static_cast<size_t>(node)];
     const int32_t d_b = b.r_begin - b.q_begin;
     const int32_t reach_floor = static_cast<int32_t>(
@@ -1749,7 +1724,6 @@ private:
   FA_WIDE_TARGET void scan_leaf(int32_t block, int32_t i, const HotRun& b,
                                 int32_t& best_score,
                                 int32_t& best_predecessor) {
-    bounds_ += kWideLanes;
     const WideLeaf& L = leaves_[static_cast<size_t>(block)];
     const int32_t d_b = b.r_begin - b.q_begin;
     const int32_t reach_floor = static_cast<int32_t>(
@@ -1838,7 +1812,6 @@ private:
   FA_WIDE_TARGET void scan_leaf(int32_t block, int32_t i, const HotRun& b,
                                 int32_t& best_score,
                                 int32_t& best_predecessor) {
-    bounds_ += kWideLanes;
     const WideLeaf& L = leaves_[static_cast<size_t>(block)];
     const int32_t d_b = b.r_begin - b.q_begin;
     const int32_t reach_floor = static_cast<int32_t>(
@@ -1918,8 +1891,6 @@ private:
   const int32_t count_;
   const int64_t reach_;
   bool log_term_ = false;
-  int64_t bounds_ = 0;
-  int64_t steps_ = 0;
 };
 
 #undef FA_WIDE_TARGET
@@ -1958,20 +1929,17 @@ static void general_scores(const std::vector<DenseRun>& runs,
   // clamp of the skip term on overlap).
   const bool prune_by_upper_bound =
       params.chn_pen_gap >= 0.0f && params.chn_pen_skip >= 0.0f;
-  // The exact arm searches the whole scored prefix, so the linear scan does not run after it.
-  const bool use_exact =
+  const bool use_tree =
       params.diag_min_runs >= 0 &&
       count >= static_cast<int64_t>(params.diag_min_runs);
-  if (!use_exact)
+  if (!use_tree)
     window += params.bw;
 
-  // The arms hold references only, so an unused one allocates nothing.
   ExactArm exact(hot, params, scratch, static_cast<int32_t>(count));
-  // exact == 1 takes the wide arm where the CPU and the pool allow it; 2 forces ExactArm.
 #if FA_DENSE_EXACT_WIDE
   ExactWideArm wide(hot, params, scratch, static_cast<int32_t>(count));
-  const bool use_wide = use_exact && params.exact == 1 &&
-                        ExactWideArm::supported() && wide.in_domain();
+  const bool use_wide =
+      use_tree && ExactWideArm::supported() && wide.in_domain();
 #else
   const bool use_wide = false;
 #endif
@@ -1979,7 +1947,7 @@ static void general_scores(const std::vector<DenseRun>& runs,
 #if FA_DENSE_EXACT_WIDE
     wide.build();
 #endif
-  } else if (use_exact) {
+  } else if (use_tree) {
     exact.build();
   }
 
@@ -1998,8 +1966,8 @@ static void general_scores(const std::vector<DenseRun>& runs,
       ++start;
     }
     int64_t j = i - 1;
-    if (use_exact) {
-      // The exact arm answers over the whole scored prefix, beyond the look-back window too.
+    if (use_tree) {
+      // Both trees search the full scored prefix.
 #if FA_DENSE_EXACT_WIDE
       if (use_wide)
         wide.search(static_cast<int32_t>(i), best_score, best_predecessor);
@@ -2008,7 +1976,7 @@ static void general_scores(const std::vector<DenseRun>& runs,
         exact.search(static_cast<int32_t>(i), best_score, best_predecessor);
       j = i;
     }
-    for (; (!use_exact || j < i) && j >= start; --j) {
+    for (; (!use_tree || j < i) && j >= start; --j) {
       const HotRun& a = hot[static_cast<size_t>(j)];
       if (prune_by_upper_bound && int64_t{a.upper} + bi.w <= best_score)
         break;
@@ -2066,7 +2034,7 @@ static void general_scores(const std::vector<DenseRun>& runs,
 #if FA_DENSE_EXACT_WIDE
       wide.activate(static_cast<int32_t>(i));
 #endif
-    } else if (use_exact) {
+    } else if (use_tree) {
       exact.activate(static_cast<int32_t>(i));
     }
     hot[static_cast<size_t>(i)].upper =
@@ -2086,15 +2054,6 @@ static void general_scores(const std::vector<DenseRun>& runs,
   scores.resize(static_cast<size_t>(count));
   for (int64_t i = 0; i < count; ++i)
     scores[static_cast<size_t>(i)] = hot[static_cast<size_t>(i)].score;
-  result.exact_runs = use_exact ? count : 0;
-#if FA_DENSE_EXACT_WIDE
-  result.exact_nodes = use_wide ? wide.bounds() : exact.nodes();
-  result.exact_steps = use_wide ? wide.steps() : exact.steps();
-#else
-  result.exact_nodes = exact.nodes();
-  result.exact_steps = exact.steps();
-#endif
-  result.exact_wide = use_wide;
 }
 
 DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
@@ -2117,9 +2076,6 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
         read_search::Search solver(prices, scratch.regions,
                                    scratch.predecessors, result.scores, params);
         solver.run(runs);
-        result.exact_runs = count;
-        result.exact_nodes = solver.bounds;
-        result.exact_steps = solver.steps;
       }
     };
     static const read_search::TabulatedPrices table;
@@ -2197,8 +2153,7 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
 }
 
 ChainResult chain_dense_colinear(std::vector<Anchor> anchors,
-                                 DenseChainParams params,
-                                 DenseChainStats* stats) {
+                                 DenseChainParams params) {
   ChainResult result;
   if (params.max_dist_x < params.bw)
     params.max_dist_x = params.bw;
@@ -2227,20 +2182,7 @@ ChainResult chain_dense_colinear(std::vector<Anchor> anchors,
   std::vector<int32_t>& links = dense_chain_scratch().links;
   const std::vector<DenseRun> runs =
       dense_collapse_runs_stream(result.anchors, params.span, links);
-  if (stats != nullptr) {
-    stats->runs = static_cast<int64_t>(runs.size());
-    stats->anchors = static_cast<int64_t>(result.anchors.size());
-    // dense_run_chain's use_exact test.
-    stats->used_exact_arm = params.diag_min_runs >= 0 &&
-                            static_cast<int64_t>(runs.size()) >=
-                                static_cast<int64_t>(params.diag_min_runs);
-  }
   const DenseRunResult collapsed = dense_run_chain(runs, params);
-  if (stats != nullptr) {
-    stats->exact_runs = collapsed.exact_runs;
-    stats->exact_nodes = collapsed.exact_nodes;
-    stats->exact_steps = collapsed.exact_steps;
-  }
 
   // Expand each run chain to its anchors. Within a run they ascend in r and q; across runs
   // a successor may overlap its predecessor, and its overlapped head, already discounted

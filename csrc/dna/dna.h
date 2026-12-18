@@ -857,9 +857,6 @@ struct DnaPlacementCandidateChain {
   // admits, the anchors a harvest of its window alone would build.
   std::uint64_t deferred_anchors = 0;
   std::uint64_t rescued_anchors = 0;
-  // Runs produced by the whole-query pass's collapse; on the
-  // group's first member with a window only.
-  std::int64_t dense_runs = 0;
 };
 
 // Catalogue rivals chained over the whole query for the MAPQ, per ranking.

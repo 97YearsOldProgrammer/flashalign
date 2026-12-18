@@ -231,7 +231,6 @@ void reset_pass_record(DnaPlacementCandidateChain& record) {
   record.exact = false;
   record.deferred_anchors = 0;
   record.rescued_anchors = 0;
-  record.dense_runs = 0;
 }
 
 // The candidate's whole-query window on its contig, of `chromosome_length`;
@@ -599,36 +598,24 @@ void harvest_group_anchors(
   }
 }
 
-// One pass's chains over its pool: the chain call's result, its partition, and
-// the call's statistics and parameters.
-struct PassChains {
-  chaining::ChainResult chained;
-  chaining::ChainPartition partition;
-  chaining::DenseChainStats stats;
-  chaining::DenseChainParams params;
-};
-
 // The asm rows: minimap2's two chain passes (map.c mm_map_frag), with the
 // exact dense chain in place of its mg_lchain_rmq. Pass 1 chains the pool at
 // cigar_dp_bw as band and cigar_dp_max_gap as reach (raised to the band, as
 // lchain.c raises max_dist); the anchors of its chains with at least min_cnt
 // anchors, counted on the expanded chain, and scoring at least -m are chained
 // again with `params`, the pass's own. Unlike minimap2, pass 2 always runs (no
-// rescue test) and keeps its chains without the floors. `stats` gets pass 2's
-// counters plus pass 1's search counters.
+// rescue test) and keeps its chains without the floors.
 chaining::ChainResult chain_two_pass(const DnaContext& context,
                                      std::vector<chaining::Anchor> anchors,
-                                     const chaining::DenseChainParams& params,
-                                     chaining::DenseChainStats& stats) {
+                                     const chaining::DenseChainParams& params) {
   chaining::DenseChainParams first_params = params;
   first_params.bw = std::max(1, context.opts.cigar_dp_bw);
   first_params.max_dist_x = first_params.max_dist_y =
       std::max(first_params.bw, context.opts.cigar_dp_max_gap);
   first_params.min_sc = context.opts.min_chain_score;
   first_params.min_cnt = 1;
-  chaining::DenseChainStats first_stats;
   const chaining::ChainResult first = chaining::chain_dense_colinear(
-      std::move(anchors), first_params, &first_stats);
+      std::move(anchors), first_params);
   const std::size_t min_anchors = static_cast<std::size_t>(
       std::max(1, context.opts.cigar_dp_split_min_anchors));
   std::vector<std::uint8_t> kept(first.anchors.size(), 0);
@@ -646,39 +633,22 @@ chaining::ChainResult chain_two_pass(const DnaContext& context,
   survivors.reserve(count);
   for (std::size_t at = 0; at < first.anchors.size(); ++at)
     if (kept[at] != 0) survivors.push_back(first.anchors[at]);
-  chaining::ChainResult chained =
-      chaining::chain_dense_colinear(std::move(survivors), params, &stats);
-  stats.exact_runs += first_stats.exact_runs;
-  stats.exact_nodes += first_stats.exact_nodes;
-  stats.exact_steps += first_stats.exact_steps;
-  return chained;
+  return chaining::chain_dense_colinear(std::move(survivors), params);
 }
 
-// The chain half of a pass: sorts and deduplicates the pool, chains it densely,
-// and partitions the chains. Sets the record's run count.
-void chain_pool(const DnaContext& context, const DnaPlacementFamily& family,
-                std::vector<chaining::Anchor> anchors,
-                DnaPlacementCandidateChain& record,
-                PassChains& out) {
+chaining::ChainResult chain_pool(const DnaContext& context,
+                                 const DnaPlacementFamily& family,
+                                 std::vector<chaining::Anchor> anchors) {
   internal::sort_unique_pool_anchors(anchors);
-
   const chaining::ColinearChainParams chain_params =
       dna_candidate_chain_params(context, internal::pass_diagonal_band(context),
                                  family.seed_length);
-  chaining::DenseChainStats& dense_stats = out.stats;
-  out.params = dna_dense_chain_params(chain_params, family.seed_length,
-                                      context.opts.dna_dense_diag_min_runs);
-  out.params.read_placement = !context.opts.chain_two_pass;
-  // The dense chain: the pool collapsed to exact diagonal runs.
-  out.chained = context.opts.chain_two_pass
-                    ? chain_two_pass(context, std::move(anchors), out.params,
-                                     dense_stats)
-                    : chaining::chain_dense_colinear(std::move(anchors),
-                                                     out.params, &dense_stats);
-  const chaining::ChainResult& chained = out.chained;
-  record.dense_runs = dense_stats.runs;
-  out.partition =
-      chaining::partition_chains(chained, ::fa::cpu::split::kHalfFloor);
+  chaining::DenseChainParams params = dna_dense_chain_params(
+      chain_params, family.seed_length, context.opts.dna_dense_diag_min_runs);
+  if (context.opts.chain_two_pass)
+    return chain_two_pass(context, std::move(anchors), params);
+  params.read_placement = true;
+  return chaining::chain_dense_colinear(std::move(anchors), params);
 }
 
 // The catalogue's whole-query passes, one per (contig, strand) group of its
@@ -692,9 +662,7 @@ void chain_pool(const DnaContext& context, const DnaPlacementFamily& family,
 // The member holding the partition's primary keeps its f2 and n_sub; another
 // takes its best other chain's score as f2 and n_sub 0. A member left without
 // a chain has the status its own empty pass would have. Every record is
-// exact. Each member keeps its harvest counters; the group's run count goes to
-// its first member with a window. A one-member group is that candidate's own
-// pass.
+// exact. Each member keeps its own harvest counters.
 void chain_pooled_groups(const DnaContext& context,
                          const DnaPlacementFamily& family,
                          DnaPlacementChainingResult& result,
@@ -729,8 +697,6 @@ void chain_pooled_groups(const DnaContext& context,
       reset_pass_record(result.candidates[index]);
       result.candidates[index].exact = true;
     }
-    // The group's pass.
-    DnaPlacementCandidateChain pass;
     const std::vector<RetainedSeedRef>& seeds =
         reverse ? seed_index.fine_reverse() : seed_index.fine_forward();
     const DnaPlacementChainStatus refusal = internal::contig_lane_refusal(
@@ -772,13 +738,10 @@ void chain_pooled_groups(const DnaContext& context,
       for (const PassMember& member : windowed) chainless(member.index);
       continue;
     }
-    DnaPlacementCandidateChain& first_record =
-        result.candidates[windowed.front().index];
-    PassChains chains;
-    chain_pool(context, family, std::move(anchors), pass, chains);
-    first_record.dense_runs = pass.dense_runs;
-    const chaining::ChainResult& chained = chains.chained;
-    const chaining::ChainPartition& partition = chains.partition;
+    const chaining::ChainResult chained =
+        chain_pool(context, family, std::move(anchors));
+    const chaining::ChainPartition partition =
+        chaining::partition_chains(chained, ::fa::cpu::split::kHalfFloor);
 
     owned.assign(windowed.size(), {});
     for (std::size_t which = 0;
@@ -1151,7 +1114,7 @@ chaining::ColinearChainParams dna_candidate_chain_params(
 chaining::DenseChainParams
 dna_dense_chain_params(const chaining::ColinearChainParams& params,
                        int seed_length, int diag_min_runs) {
-  chaining::DenseChainParams dense;
+  chaining::DenseChainParams dense(diag_min_runs);
   dense.span = seed_length;
   dense.max_dist_x = params.max_dist_x;
   dense.max_dist_y = params.max_dist_y;
@@ -1160,8 +1123,6 @@ dna_dense_chain_params(const chaining::ColinearChainParams& params,
   dense.min_cnt = params.min_cnt;
   dense.chn_pen_gap = params.chn_pen_gap;
   dense.chn_pen_skip = params.chn_pen_skip;
-  // The crossover counts collapsed runs in one group.
-  dense.diag_min_runs = diag_min_runs;
   return dense;
 }
 

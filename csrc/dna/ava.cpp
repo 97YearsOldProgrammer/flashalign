@@ -471,7 +471,7 @@ chaining::ChainResult chain_target_pool(const DnaContext& context,
   chaining::DenseChainParams params = dna_dense_chain_params(
       chain_params, seed_length, context.opts.dna_dense_diag_min_runs);
   params.link_gap = context.opts.cigar_dp_max_gap;
-  return chaining::chain_dense_colinear(std::move(anchors), params, nullptr);
+  return chaining::chain_dense_colinear(std::move(anchors), params);
 }
 
 // Hands one target's chains to its windowed members, best score first, in
