@@ -668,6 +668,7 @@ void chain_pool(const DnaContext& context, const DnaPlacementFamily& family,
   chaining::DenseChainStats& dense_stats = out.stats;
   out.params = dna_dense_chain_params(chain_params, family.seed_length,
                                       context.opts.dna_dense_diag_min_runs);
+  out.params.read_placement = !context.opts.chain_two_pass;
   // The dense chain: the pool collapsed to exact diagonal runs.
   out.chained = context.opts.chain_two_pass
                     ? chain_two_pass(context, std::move(anchors), out.params,
@@ -1159,7 +1160,7 @@ dna_dense_chain_params(const chaining::ColinearChainParams& params,
   dense.min_cnt = params.min_cnt;
   dense.chn_pen_gap = params.chn_pen_gap;
   dense.chn_pen_skip = params.chn_pen_skip;
-  // Pools at or above this run count use the diagonal-keyed search.
+  // The crossover counts collapsed runs in one group.
   dense.diag_min_runs = diag_min_runs;
   return dense;
 }

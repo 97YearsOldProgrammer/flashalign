@@ -61,11 +61,8 @@ namespace lr {
 // nominated when its vote is at least this fraction of the read's best.
 inline constexpr double kDnaProductionVoteAdmissionRatio = 0.25;
 
-// Collapsed-run count at or above which the dense chain's predecessor search
-// is the exact branch-and-bound search instead of the linear scan
-// (chaining::kDenseDiagMinRuns, restated to keep chaining out of this header).
-// Both return the recurrence's optimum; branch-and-bound is cheaper on large
-// pools. 0 sends every pool to branch-and-bound, -1 every pool to the scan.
+// Crossover from scan to tree search per collapsed group. Long reads
+// use signed jumps and coordinate partitions. Both searches are exact.
 inline constexpr int kDnaDenseDiagMinRuns = 2048;
 
 // minimap2's min_ksw_len, in bases: the piece length of its gap-filling loop

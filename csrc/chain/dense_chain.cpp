@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -32,14 +34,15 @@ constexpr int32_t kNegInf = INT32_MIN;
 
 // minimap2's fast log2, as in colinear_chain.cpp.
 float mg_log2(float x) {
-  union {
-    float f;
-    uint32_t i;
-  } z = {x};
-  float log_2 = static_cast<float>(((z.i >> 23) & 255)) - 128.0f;
-  z.i &= ~(255u << 23);
-  z.i += 127u << 23;
-  log_2 += (-0.34484843f * z.f + 2.02466578f) * z.f - 0.67487759f;
+  static_assert(sizeof(float) == sizeof(uint32_t) &&
+                std::numeric_limits<float>::is_iec559);
+  uint32_t bits;
+  std::memcpy(&bits, &x, sizeof(bits));
+  float log_2 = static_cast<float>(((bits >> 23) & 255)) - 128.0f;
+  bits &= ~(255u << 23);
+  bits += 127u << 23;
+  std::memcpy(&x, &bits, sizeof(x));
+  log_2 += (-0.34484843f * x + 2.02466578f) * x - 0.67487759f;
   return log_2;
 }
 
@@ -81,7 +84,7 @@ int32_t dense_step(const RunB& b, const RunA& a,
   const int64_t dd = dr > dq ? dr - dq : dq - dr;
   if (dd > params.bw)
     return kNegInf;
-  // Every arm elects through this test, and its bounds only prune, so they stay exact.
+  // Overlap chaining can also cap the reference step.
   if (params.link_gap > 0 && (dq > params.link_gap || dr > params.link_gap))
     return kNegInf;
   const int64_t dg = dr < dq ? dr : dq;
@@ -272,12 +275,437 @@ struct WideVisit {
 // where that hash is the identity, so a diagonal d >= 0 keeps its slot.
 inline int64_t dense_diagonal_key(int64_t d) { return d + (int64_t{1} << 31); }
 
+// A placement run has weight Q-q = R-r, diagonal d = r-q = R-Q.
+// Strict progress at both ends reduces dense_step to the target weight
+// plus the source score less overlap and drift. A zero carry starts fresh.
+namespace read_search {
+
+constexpr int scale = 250;
+constexpr int leaf_size = 8;
+
+inline int drift(int64_t d, float gap) {
+  if (d == 0)
+    return 0;
+  const float linear = gap * static_cast<float>(d);
+  return static_cast<int>(linear + 0.5f * mg_log2(static_cast<float>(d + 1)));
+}
+
+// The scan needs P(D) >= floor(slope*D/scale) for both signed jumps.
+// The tree also needs the suffix minimum of scale*P(D) - slope*D.
+struct TabulatedPrices {
+  static constexpr int span = 21;
+  static constexpr int slope = 2 * span;
+  static constexpr int limit = 100000;
+  int fee[limit + 1], residual[limit + 1];
+  bool valid = true;
+
+  TabulatedPrices() {
+    int low = INT32_MAX;
+    for (int d = limit; d >= 0; --d) {
+      fee[d] = drift(d, 0.008f * span);
+      if ((d < limit && fee[d] > fee[d + 1]) || fee[d] < slope * d / scale)
+        valid = false;
+      low = std::min(low, scale * fee[d] - slope * d);
+      residual[d] = low;
+    }
+  }
+
+  int cost(int64_t d) const { return fee[d]; }
+  int lower(int64_t d) const { return fee[d]; }
+  int correction(int64_t d) const { return residual[d]; }
+};
+
+// No table proportional to the user's band. For 1 <= k <= 23, the
+// margin of 1 in 2k-1 covers binary32 roundoff in 0.008f*k*D.
+// Truncation loses at most scale-1 in the scaled integer bound.
+struct DirectPrices {
+  int slope;
+  float gap;
+
+  int cost(int64_t d) const { return drift(d, gap); }
+  int lower(int64_t d) const { return static_cast<int>(slope * d / scale); }
+  int correction(int64_t) const { return 1 - scale; }
+};
+
+struct Link {
+  int upper, max_q_end;
+  int16_t plus, minus;
+};
+
+// A reverse scan takes only strict improvements. Each signed key links to
+// the previous strictly larger value. The links are also the build stacks.
+template <class Prices>
+void scan(const Prices& price, const std::vector<DenseRun>& runs,
+          const DenseChainParams& p, std::vector<Link>& links,
+          std::vector<int32_t>& pred, std::vector<int32_t>& score) {
+  const int n = int(runs.size());
+  links.resize(n);
+  pred.resize(n);
+  score.resize(n);
+  const int back = std::min(p.max_dist_x, p.max_dist_y) - p.span;
+  const int64_t slope = price.slope;
+  const auto key = [&](int j, int sign) {
+    return int64_t{scale} * score[j] + slope * sign * runs[j].d;
+  };
+  int row = 0, fall = 0, upper = 0, end = 0;
+  for (int i = 0; i < n; ++i) {
+    const auto& b = runs[i];
+    // Neither the equal-reference row nor the nonincreasing query
+    // suffix contains a legal predecessor.
+    if (i && runs[i - 1].r_begin != b.r_begin)
+      row = i;
+    if (i && runs[i - 1].q_begin < b.q_begin)
+      fall = i;
+    const int low = b.q_begin - back;
+    int carry = 0, parent = -1;
+    const int64_t tilt = slope * b.d;
+    for (int j = std::min(row, fall) - 1; j >= 0;) {
+      const auto& a = runs[j];
+      const auto& link = links[j];
+      if (link.upper <= carry || link.max_q_end < low)
+        break;
+      if (key(j, 1) <= int64_t{scale} * carry + tilt) {
+        j = link.plus;
+        continue;
+      }
+      if (key(j, -1) <= int64_t{scale} * carry - tilt) {
+        j = link.minus;
+        continue;
+      }
+      if (a.q_begin < b.q_begin && a.q_end < b.q_end && a.r_end < b.r_end &&
+          a.q_end >= low) {
+        const int64_t d = std::abs(a.d - b.d);
+        if (d <= p.bw) {
+          const int overlap =
+              std::max({0, a.q_end - b.q_begin, a.r_end - b.r_begin});
+          const int v = score[j] - overlap - price.cost(d);
+          if (v > carry) {
+            carry = v;
+            parent = j;
+            if (carry == std::min(b.q_begin, b.r_begin))
+              break;
+          }
+        }
+      }
+      --j;
+    }
+    pred[i] = parent;
+    score[i] = b.w + carry;
+    upper = std::max(upper, score[i]);
+    end = std::max(end, b.q_end);
+    int u = i - 1, v = i - 1;
+    while (u >= 0 && key(u, 1) <= key(i, 1))
+      u = links[u].plus;
+    while (v >= 0 && key(v, -1) <= key(i, -1))
+      v = links[v].minus;
+    links[i] = {upper, end, int16_t(u), int16_t(v)};
+  }
+}
+
+// A split on any of the four coordinates is a topological cut.
+// Publish the left child's completed summary while solving its right sibling.
+struct Point {
+  int q, r, Q, R, d, id,
+      score; // starts, exclusive ends, diagonal, original index, DP
+};
+
+struct Node {
+  int64_t plus = INT64_MIN, minus = INT64_MIN, trim_q = INT64_MIN,
+          trim_r = INT64_MIN;
+  int upper = 0, last = -1, lo = INT32_MAX, hi = INT32_MIN;
+  int q = INT32_MAX, r = INT32_MAX, Q = INT32_MAX, R = INT32_MAX, max_Q = 0;
+  int64_t left, right; // children, or [-1-left, right) for a leaf (left < 0)
+
+  void add(const Point& a, int64_t slope) {
+    const int64_t s = int64_t{scale} * a.score, t = slope * a.d;
+    plus = std::max(plus, s + t);
+    minus = std::max(minus, s - t);
+    trim_q = std::max(trim_q, s + t - int64_t{scale} * a.Q);
+    trim_r = std::max(trim_r, s - t - int64_t{scale} * a.R);
+    upper = std::max(upper, a.score);
+    last = std::max(last, a.id);
+    lo = std::min(lo, a.d);
+    hi = std::max(hi, a.d);
+    q = std::min(q, a.q);
+    r = std::min(r, a.r);
+    Q = std::min(Q, a.Q);
+    R = std::min(R, a.R);
+    max_Q = std::max(max_Q, a.Q);
+  }
+
+  void join(const Node& a, const Node& b) {
+    plus = std::max(a.plus, b.plus);
+    minus = std::max(a.minus, b.minus);
+    trim_q = std::max(a.trim_q, b.trim_q);
+    trim_r = std::max(a.trim_r, b.trim_r);
+    upper = std::max(a.upper, b.upper);
+    last = std::max(a.last, b.last);
+    lo = std::min(a.lo, b.lo);
+    hi = std::max(a.hi, b.hi);
+    q = std::min(a.q, b.q);
+    r = std::min(a.r, b.r);
+    Q = std::min(a.Q, b.Q);
+    R = std::min(a.R, b.R);
+    max_Q = std::max(a.max_Q, b.max_Q);
+  }
+};
+
+struct Scratch {
+  std::vector<Point> points;
+  std::vector<Node> nodes;
+  std::vector<int> hints;
+};
+
+template <class Prices> struct Search {
+  Scratch& mem;
+  std::vector<int32_t>& pred;
+  std::vector<int32_t>& scores;
+  const Prices& price;
+  const int band, back;
+  Point* pts;
+  int mask;
+  struct Root {
+    int64_t node;
+    int upper, max_Q;
+  };
+  // After 32 spatial cuts, median partitions take at most 30 more.
+  Root roots[64];
+  int depth = 0;
+  int64_t bounds = 0, steps = 0;
+  Point b;
+  int carry, parent, low;
+  int64_t tilt;
+
+  Search(const Prices& costs, Scratch& s, std::vector<int32_t>& p,
+         std::vector<int32_t>& f, const DenseChainParams& params)
+      : mem(s), pred(p), scores(f), price(costs), band(params.bw),
+        back(std::min(params.max_dist_x, params.max_dist_y) - params.span) {}
+
+  // A positive tie goes to the last original index, even across cuts.
+  bool better(int v, int id) const {
+    return v > carry || (v == carry && parent >= 0 && id > parent);
+  }
+
+  void offer(int i) {
+    ++steps;
+    const auto& a = pts[i];
+    if (!better(a.score, a.id) || a.q >= b.q || a.r >= b.r || a.Q >= b.Q ||
+        a.R >= b.R || a.Q < low)
+      return;
+    const int64_t d = std::abs(int64_t(a.d) - b.d);
+    if (d > band)
+      return;
+    const int v = a.score - std::max({0, a.Q - b.q, a.R - b.r}) - price.cost(d);
+    if (better(v, a.id)) {
+      carry = v;
+      parent = a.id;
+    }
+  }
+
+  int bound(const Node& a) {
+    ++bounds;
+    if (a.q >= b.q || a.r >= b.r || a.Q >= b.Q || a.R >= b.R || a.max_Q < low ||
+        !better(a.upper, a.last))
+      return -1;
+    const int64_t d =
+        std::max({int64_t(0), int64_t(a.lo) - b.d, int64_t(b.d) - a.hi});
+    if (d > band)
+      return -1;
+    const int raw = a.upper - price.lower(d);
+    if (!better(raw, a.last))
+      return -1;
+    // Each sign gives an upper bound with and without its associated trim.
+    const int64_t v =
+        std::min(std::min(a.plus, a.trim_q + int64_t{scale} * b.q) - tilt,
+                 std::min(a.minus, a.trim_r + int64_t{scale} * b.r) + tilt) -
+        price.correction(d);
+    if (v < 0)
+      return -1;
+    const int t = int(std::min<int64_t>(raw, v / scale));
+    return better(t, a.last) ? t : -1;
+  }
+
+  void visit(int64_t k) {
+    const auto* nodes = mem.nodes.data();
+    while (nodes[k].left >= 0) {
+      int64_t l = nodes[k].left, r = nodes[k].right;
+      int x = bound(nodes[l]), y = bound(nodes[r]);
+      if (y > x || (y == x && nodes[r].last > nodes[l].last)) {
+        std::swap(l, r);
+        std::swap(x, y);
+      }
+      if (x < 0)
+        return;
+      if (y >= 0) {
+        visit(l);
+        if (!better(y, nodes[r].last))
+          return;
+        k = r;
+      } else
+        k = l;
+    }
+    for (int i = int(nodes[k].right) - 1; i >= -1 - nodes[k].left; --i)
+      offer(i);
+  }
+
+  void query(int lo, int stop, bool tied) {
+    for (int j = lo; j < stop; ++j) {
+      b = pts[j];
+      low = b.q - back;
+      tilt = int64_t{price.slope} * b.d;
+      carry = 0;
+      parent = -1;
+      int& hint = mem.hints[uint32_t(b.d) & mask];
+      if (hint >= 0)
+        offer(hint);
+      if (!tied)
+        for (int i = j - 1; i >= lo; --i)
+          offer(i);
+      // Each root carries the maxima over itself and all older roots.
+      for (int t = depth - 1; t >= 0; --t) {
+        const Root& a = roots[t];
+        if (a.upper < carry || a.max_Q < low)
+          break;
+        if (bound(mem.nodes[a.node]) >= 0)
+          visit(a.node);
+      }
+      pred[b.id] = parent;
+      pts[j].score = scores[b.id] = carry + (b.Q - b.q);
+      hint = j;
+    }
+  }
+
+  int64_t node(int64_t l, int64_t r) {
+    const int64_t index = static_cast<int64_t>(mem.nodes.size());
+    mem.nodes.emplace_back();
+    mem.nodes.back().left = l;
+    mem.nodes.back().right = r;
+    return index;
+  }
+
+  static int coord(const Point& a, int t) {
+    return t == 0 ? a.q : t == 1 ? a.r : t == 2 ? a.Q : a.R;
+  }
+
+  // Ties across the cut cannot themselves form an edge. Prefer two
+  // distinct levels, then a short dense axis, then the widest axis.
+  int axis(int lo, int stop, const int* first, const int* last) const {
+    int k = 0;
+    for (int t = 0; t < 4; ++t) {
+      if (last[t] == first[t])
+        continue;
+      int i = lo;
+      for (; i < stop; ++i) {
+        const int x = coord(pts[i], t);
+        if (x != first[t] && x != last[t])
+          break;
+      }
+      if (i == stop)
+        return t;
+      if (last[t] - first[t] >= last[k] - first[k])
+        k = t;
+    }
+    for (int t = 0; t < 4; ++t) {
+      const int64_t length = int64_t(last[t]) - first[t] + 1;
+      if (length > 1 && length * length <= stop - lo &&
+          length - 1 < last[k] - first[k])
+        k = t;
+    }
+    return k;
+  }
+
+  int64_t partition(int lo, int stop, bool tied, int level, bool needed) {
+    if (stop - lo <= leaf_size) {
+      if (!tied)
+        std::sort(pts + lo, pts + stop,
+                  [](const Point& a, const Point& c) { return a.id < c.id; });
+      query(lo, stop, tied);
+      if (!needed)
+        return -1;
+      const int64_t k = node(-1 - lo, stop);
+      for (int i = lo; i < stop; ++i)
+        mem.nodes[k].add(pts[i], price.slope);
+      return k;
+    }
+    int first[4] = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX}, last[4] = {};
+    for (int i = lo; i < stop; ++i) {
+      for (int t = 0; t < 4; ++t) {
+        const int x = coord(pts[i], t);
+        first[t] = std::min(first[t], x);
+        last[t] = std::max(last[t], x);
+      }
+    }
+    for (int t = 0; t < 4; ++t)
+      if (first[t] == last[t])
+        tied = true;
+    // No internal edge and no future consumer.
+    if (tied && !needed) {
+      query(lo, stop, true);
+      return -1;
+    }
+    const int t = axis(lo, stop, first, last);
+    int mid = lo + (stop - lo) / 2;
+    if (level < 32 && first[t] < last[t]) {
+      const int cut = first[t] + (last[t] - first[t]) / 2;
+      mid = int(
+          std::partition(pts + lo, pts + stop,
+                         [=](const Point& a) { return coord(a, t) <= cut; }) -
+          pts);
+    } else {
+      std::nth_element(pts + lo, pts + mid, pts + stop,
+                       [=](const Point& a, const Point& c) {
+                         return coord(a, t) < coord(c, t);
+                       });
+    }
+    const int64_t l = partition(lo, mid, tied, level + 1, needed || !tied);
+    if (!tied) {
+      int f = mem.nodes[l].upper, end = mem.nodes[l].max_Q;
+      if (depth) {
+        f = std::max(f, roots[depth - 1].upper);
+        end = std::max(end, roots[depth - 1].max_Q);
+      }
+      roots[depth++] = {l, f, end};
+    }
+    const int64_t r = partition(mid, stop, tied, level + 1, needed);
+    if (!tied)
+      --depth;
+    if (!needed)
+      return -1;
+    const int64_t k = node(l, r);
+    mem.nodes[k].join(mem.nodes[l], mem.nodes[r]);
+    return k;
+  }
+
+  void run(const std::vector<DenseRun>& runs) {
+    const int n = int(runs.size());
+    pred.resize(n);
+    scores.resize(n);
+    mem.points.resize(n);
+    pts = mem.points.data();
+    for (int j = 0; j < n; ++j) {
+      const auto& a = runs[j];
+      pts[j] = {a.q_begin, a.r_begin, a.q_end, a.r_end, int(a.d), j, 0};
+    }
+    mem.nodes.clear();
+    mem.nodes.reserve(n / 2 + leaf_size);
+    mask = 1;
+    while (mask < n && mask < 65536)
+      mask *= 2;
+    mem.hints.assign(mask, -1);
+    --mask;
+    partition(0, n, false, 0, false);
+  }
+};
+} // namespace read_search
+
 // Per-thread scratch for dense_run_chain and chain_dense_colinear, kept at capacity across
 // calls. Every vector is resized or assigned before it is read.
 struct DenseChainScratch {
   ::fa::cpu::lr::FlatInt64Map<int32_t> open_runs;
   std::vector<int32_t> previous_r;
   std::vector<HotRun> hot;
+  std::vector<read_search::Link> jumps;
+  read_search::Scratch regions;
   std::vector<int32_t> predecessors;
   std::vector<int32_t> marks;
   std::vector<std::pair<int32_t, int64_t>> ranked_ends;
@@ -1497,20 +1925,13 @@ private:
 #undef FA_WIDE_TARGET
 #endif // FA_DENSE_EXACT_WIDE
 
-// The run DP, as colinear_chain.cpp's chain_driver over runs, with two exact predecessor
-// searches:
-//   linear  a descending scan pruned by `upper`, the prefix max of scores. gain <= W_B and
-//           drift >= 0, so the scan stops once upper[j] + W_B <= best; upper only falls as
-//           j descends and best only grows, so the stop is exact.
-//   exact   ExactWideArm or ExactArm, for pools of diag_min_runs runs or more: branch and
-//           bound over every scored run, returning the linear scan's score and predecessor.
-DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
-                               const DenseChainParams& params) {
-  DenseRunResult result;
+// General run DP. The scan stops at upper[j] + weight <= best because
+// gain is at most the target weight and drift is nonnegative. The trees
+// search the whole scored prefix with the same election rule.
+static void general_scores(const std::vector<DenseRun>& runs,
+                           const DenseChainParams& params,
+                           DenseChainScratch& scratch, DenseRunResult& result) {
   const int64_t count = static_cast<int64_t>(runs.size());
-  if (count == 0)
-    return result;
-  DenseChainScratch& scratch = dense_chain_scratch();
   // Coordinates copied in; score and upper are written by the sweep before they are read.
   std::vector<HotRun>& hot = scratch.hot;
   hot.resize(static_cast<size_t>(count));
@@ -1525,8 +1946,6 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
   }
   std::vector<int32_t>& predecessors = scratch.predecessors;
   predecessors.resize(static_cast<size_t>(count));
-  std::vector<int32_t>& marks = scratch.marks;
-  marks.assign(static_cast<size_t>(count), 0);
   // dense_step admits dq <= max_dist_x and |dr - dq| <= bw, from A's end to B's start, so
   // an admissible predecessor starts at most max_dist_x + bw + its own r-extent back. The
   // linear scan's look-back window is that with the longest run's r-extent: none is dropped.
@@ -1591,7 +2010,7 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
     }
     for (; (!use_exact || j < i) && j >= start; --j) {
       const HotRun& a = hot[static_cast<size_t>(j)];
-      if (prune_by_upper_bound && a.upper + bi.w <= best_score)
+      if (prune_by_upper_bound && int64_t{a.upper} + bi.w <= best_score)
         break;
       const int32_t step = dense_step(bi, a, params);
       if (step == kNegInf)
@@ -1676,7 +2095,44 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
   result.exact_steps = exact.steps();
 #endif
   result.exact_wide = use_wide;
+}
 
+DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
+                               const DenseChainParams& params) {
+  DenseRunResult result;
+  const int64_t count = static_cast<int64_t>(runs.size());
+  if (count == 0)
+    return result;
+  DenseChainScratch& scratch = dense_chain_scratch();
+  // A negative crossover requests the general linear scan. Each signed
+  // link must hold every index below the crossover and the -1 sentinel.
+  if (params.read_placement && params.diag_min_runs >= 0 &&
+      params.diag_min_runs <= INT16_MAX && params.link_gap == 0 &&
+      params.chn_pen_skip == 0 && params.chn_pen_gap == 0.008f * params.span) {
+    const auto solve = [&](const auto& prices) {
+      if (count < params.diag_min_runs) {
+        read_search::scan(prices, runs, params, scratch.jumps,
+                          scratch.predecessors, result.scores);
+      } else {
+        read_search::Search solver(prices, scratch.regions,
+                                   scratch.predecessors, result.scores, params);
+        solver.run(runs);
+        result.exact_runs = count;
+        result.exact_nodes = solver.bounds;
+        result.exact_steps = solver.steps;
+      }
+    };
+    static const read_search::TabulatedPrices table;
+    if (params.span == table.span && params.bw <= table.limit && table.valid)
+      solve(table);
+    else
+      solve(read_search::DirectPrices{2 * params.span - 1, params.chn_pen_gap});
+  } else {
+    general_scores(runs, params, scratch, result);
+  }
+
+  const auto& scores = result.scores;
+  const auto& predecessors = scratch.predecessors;
   std::vector<std::pair<int32_t, int64_t>>& ranked_ends = scratch.ranked_ends;
   ranked_ends.clear();
   ranked_ends.reserve(static_cast<size_t>(count));
@@ -1693,7 +2149,8 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
                 return left.first < right.first;
               return left.second < right.second;
             });
-  std::fill(marks.begin(), marks.end(), 0);
+  auto& marks = scratch.marks;
+  marks.assign(runs.size(), 0);
   const int32_t max_drop = params.bw;
   for (int64_t k = static_cast<int64_t>(ranked_ends.size()) - 1; k >= 0; --k) {
     const int64_t chain_start = ranked_ends[static_cast<size_t>(k)].second;
@@ -1822,7 +2279,8 @@ ChainResult chain_dense_colinear(std::vector<Anchor> anchors,
 std::size_t dense_chain_scratch_bytes() {
   const DenseChainScratch& s = dense_chain_scratch();
   std::size_t bytes =
-      capacity_bytes(s.previous_r, s.hot, s.predecessors, s.marks,
+      capacity_bytes(s.previous_r, s.hot, s.jumps, s.regions.points,
+                     s.regions.nodes, s.regions.hints, s.predecessors, s.marks,
                      s.ranked_ends, s.links, s.exact_tree, s.exact_ids,
                      s.exact_leaf, s.exact_stack, s.exact_build) +
       s.open_runs.heap_bytes() + s.exact_diag_last.heap_bytes();

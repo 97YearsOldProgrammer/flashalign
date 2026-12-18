@@ -264,9 +264,9 @@ namespace chaining {
 // anchor level (its own expanded anchor path), so the collapsed optimum never exceeds the
 // anchor-level one. The runs are the perfect chains of Rizzo, Caceres & Makinen (ISBRA 2025).
 
-// Pools of at least this many runs take the exact arm below; smaller ones take the linear
-// scan under the prefix-max bound. Both are exact searches of the recurrence, so the
-// threshold chooses a cost, not an approximation.
+// Generic crossover. DNA placement supplies its own count after collapse.
+// Read placement uses signed score jumps below it and coordinate partitions
+// from it up. Other callers use the prefix scan and the trees below.
 inline constexpr int32_t kDenseDiagMinRuns = 512;
 
 // The exact arm: branch and bound over a static k-d tree of the runs (median splits
@@ -324,6 +324,9 @@ struct DenseChainParams {
   // Exact-arm implementation: 1 uses the wide arm where the CPU and the pool allow it and
   // the portable one otherwise; 2 forces the portable one. Both give the same result.
   int32_t exact = 1;
+  // Single-pass long-read pools only: nonnegative coordinates, w equal
+  // to both extents, drift 0.008*k, no skip or separate link cap.
+  bool read_placement = false;
 };
 
 // Builds the runs in one pass: a same-diagonal anchor joins its diagonal's open run when
@@ -342,9 +345,9 @@ struct DenseRunChain {
 struct DenseRunResult {
   std::vector<DenseRunChain> chains;
   std::vector<int32_t> scores;
-  // Exact-arm work, 0 when it did not run: successors searched, bounds computed (tree
-  // nodes, or lanes in the wide arm) and dense_step calls. exact_steps can differ between
-  // standard libraries, since the run order inside a wide leaf block is unspecified.
+  // Tree work, zero below the crossover: targets, bounds (nodes or vector
+  // lanes) and point trials (read offers or general dense_step calls).
+  // Traversal counts can depend on the standard library's partition order.
   int64_t exact_runs = 0;
   int64_t exact_nodes = 0;
   int64_t exact_steps = 0;
