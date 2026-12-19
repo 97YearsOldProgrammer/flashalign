@@ -48,7 +48,7 @@ class RetainedSeedDensity;
 struct ResolvedDnaOptions {
   // Local interval-anchor harvest.
   int cigar_local_interval_anchor_interval_pad = 512;
-  // Crossover from scanning to tree search, in collapsed runs per group.
+  // Crossover from signed jumps to coordinate partitions, in runs per group.
   int dna_dense_diag_min_runs = 2048;
   // Occurrence gate of the whole-query exact pass (--max-chain-occ, by
   // default the vote's resolved cap); 0 = off.
@@ -937,8 +937,7 @@ dna_candidate_chain_params(const DnaContext& context, int band,
                            int seed_length);
 
 // The same parameters for the dense run chain: the scoring is unchanged, and
-// max_iter and max_skip have no counterpart. Placement selects the search
-// after constructing these shared parameters.
+// max_iter and max_skip have no counterpart.
 chaining::DenseChainParams
 dna_dense_chain_params(const chaining::ColinearChainParams& params,
                        int seed_length, int diag_min_runs);

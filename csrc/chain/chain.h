@@ -258,22 +258,6 @@ namespace fa {
 namespace cpu {
 namespace chaining {
 
-// A maximal run of touching or overlapping k-mers on one diagonal.
-// Its weight is the number of bases covered.
-struct DenseRun {
-  int64_t d = 0;
-  int32_t q_begin = 0;
-  int32_t q_end = 0;
-  int32_t r_begin = 0;
-  int32_t r_end = 0;
-  int32_t w = 0;
-  int32_t raw_count = 0;
-  // Pool indices of the run's first and last anchor; with the builder's `links` they
-  // expand the run to its anchors in ascending r (and q).
-  int32_t first = -1;
-  int32_t last = -1;
-};
-
 struct DenseChainParams {
   explicit DenseChainParams(int32_t crossover) : diag_min_runs(crossover) {}
 
@@ -282,44 +266,16 @@ struct DenseChainParams {
   int32_t max_dist_x = 20000;
   int32_t max_dist_y = 20000;
   int32_t bw = 20000;
-  // A link's bound on both dq and dr in dense_step, 0 for none. Unlike max_dist it is not
-  // raised to the band, and the reach, the search bounds and the backtrack's drop do not
-  // read it.
+  // Additional inclusive cap on both dq and dr. Zero disables it.
+  // Never raised to the band and independent of the backtrack drop.
   int32_t link_gap = 0;
   int32_t min_sc = 1;
   int32_t min_cnt = 1;
   float chn_pen_gap = 0.168f;
-  float chn_pen_skip = 0.0f;
-  // Count collapsed runs per target and strand. Long reads switch from
-  // signed jumps to coordinate partitions. Assembly and overlap switch
-  // from a prefix scan to the portable or vector tree.
+  // Switch from signed jumps to coordinate partitions at this many
+  // collapsed runs per target and strand.
   int32_t diag_min_runs;
-  // Single-pass long-read pools only: nonnegative coordinates, w equal
-  // to both extents, drift 0.008*k, no skip or separate link cap.
-  bool read_placement = false;
 };
-
-// Builds the runs in one pass: a same-diagonal anchor joins its diagonal's open run when
-// its r-step from the run's last anchor is at most `span`, else it opens a new run. `pool`
-// must be ascending in r. links[i] is the next anchor in i's run, or -1. The runs come back
-// sorted by (r_begin, q_begin, q_end).
-std::vector<DenseRun>
-dense_collapse_runs_stream(const std::vector<Anchor>& pool, int32_t span,
-                           std::vector<int32_t>& links);
-
-struct DenseRunChain {
-  std::vector<int32_t> idx; // run indices, query order
-  int32_t score = 0;
-};
-
-struct DenseRunResult {
-  std::vector<DenseRunChain> chains;
-  std::vector<int32_t> scores;
-};
-
-// The run DP and chain assembly. `runs` must be in ascending r_begin order.
-DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
-                               const DenseChainParams& params);
 
 // Pool -> runs -> run DP -> anchor chains. The result owns the pool; every chain's anchor
 // indices are strictly ascending in both q and r.

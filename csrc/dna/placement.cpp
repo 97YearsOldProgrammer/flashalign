@@ -643,11 +643,10 @@ chaining::ChainResult chain_pool(const DnaContext& context,
   const chaining::ColinearChainParams chain_params =
       dna_candidate_chain_params(context, internal::pass_diagonal_band(context),
                                  family.seed_length);
-  chaining::DenseChainParams params = dna_dense_chain_params(
+  const chaining::DenseChainParams params = dna_dense_chain_params(
       chain_params, family.seed_length, context.opts.dna_dense_diag_min_runs);
   if (context.opts.chain_two_pass)
     return chain_two_pass(context, std::move(anchors), params);
-  params.read_placement = true;
   return chaining::chain_dense_colinear(std::move(anchors), params);
 }
 
@@ -1122,7 +1121,6 @@ dna_dense_chain_params(const chaining::ColinearChainParams& params,
   dense.min_sc = params.min_sc;
   dense.min_cnt = params.min_cnt;
   dense.chn_pen_gap = params.chn_pen_gap;
-  dense.chn_pen_skip = params.chn_pen_skip;
   return dense;
 }
 

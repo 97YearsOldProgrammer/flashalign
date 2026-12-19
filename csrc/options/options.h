@@ -61,8 +61,7 @@ namespace lr {
 // nominated when its vote is at least this fraction of the read's best.
 inline constexpr double kDnaProductionVoteAdmissionRatio = 0.25;
 
-// Crossover from scan to tree search per collapsed group. Long reads
-// use signed jumps and coordinate partitions. Both searches are exact.
+// Crossover from signed jumps to coordinate partitions per collapsed group.
 inline constexpr int kDnaDenseDiagMinRuns = 2048;
 
 // minimap2's min_ksw_len, in bases: the piece length of its gap-filling loop

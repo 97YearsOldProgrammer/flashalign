@@ -19,7 +19,7 @@ add_library(flashalign_chain STATIC
 flashalign_configure_internal_target(flashalign_chain)
 target_link_libraries(flashalign_chain PRIVATE
     flashalign_core)
-# dense_chain.cpp's vector code must round exactly as its scalar code, so no FMA contraction.
+# Keep dense chain drift prices reproducible at integer boundaries.
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(csrc/chain/dense_chain.cpp PROPERTIES
         COMPILE_OPTIONS "-ffp-contract=off")
