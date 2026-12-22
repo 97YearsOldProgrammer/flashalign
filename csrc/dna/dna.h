@@ -321,8 +321,6 @@ struct RetainedSeedRef {
   // (options/options.h kDnaTileRescueOcc), or its fine twin, which
   // placement's harvest gate admits too.
   bool rescued = false;
-  // minimap2's seed tandem: a seed whose query neighbour has the same key (seed.c), on every hit.
-  bool tandem = false;
 };
 static_assert(sizeof(RetainedSeedRef) == 12, "RetainedSeedRef is 12 bytes");
 
@@ -330,9 +328,8 @@ class RetainedSeedDensity {
  public:
   // A rescued vote seed's fine twin is the fine seed of its strand with its
   // read_pos and key: both come from the strand's one seed stream. A fine seed
-  // is tandem by its neighbours in its strand's whole fine stream, a vote seed
-  // as its fine twin. A fine seed marked in `readmitted` (DnaContext::
-  // readmitted, at its forward read position) is rescued too.
+  // marked in `readmitted` (DnaContext::readmitted, at its forward read
+  // position) is rescued too.
   bool build(const SeedIndex& index,
              const std::vector<ChainWindowRetainedSeed>* forward,
              const std::vector<ChainWindowRetainedSeed>* reverse,
@@ -354,19 +351,16 @@ class RetainedSeedDensity {
   void release_excess_for_read(std::size_t read_len);
 
   std::size_t heap_bytes() const {
-    return capacity_bytes(entries_, fine_entry_, forward_, reverse_,
-                          fine_forward_, fine_reverse_);
+    return capacity_bytes(entries_, fine_entry_, fine_forward_, fine_reverse_);
   }
 
-  // The buffers only build() reads: the forward fine seeds' entries and the
-  // vote seeds' refs. Freeing them leaves every reader's view intact.
+  // The buffer only build() reads: the forward fine seeds' entries. Freeing it
+  // leaves every reader's view intact.
   std::size_t build_scratch_bytes() const {
-    return capacity_bytes(fine_entry_, forward_, reverse_);
+    return capacity_bytes(fine_entry_);
   }
   void release_build_scratch() {
     std::vector<std::int64_t>().swap(fine_entry_);
-    std::vector<RetainedSeedRef>().swap(forward_);
-    std::vector<RetainedSeedRef>().swap(reverse_);
   }
 
   // Entries use capture IDs when available; absent views have no refs.
@@ -436,8 +430,6 @@ class RetainedSeedDensity {
   std::vector<RetainedSeedDensityEntry> entries_;
   // The forward fine seeds' entries by position, -1 where skipped.
   std::vector<std::int64_t> fine_entry_;
-  std::vector<RetainedSeedRef> forward_;
-  std::vector<RetainedSeedRef> reverse_;
   std::vector<RetainedSeedRef> fine_forward_;
   std::vector<RetainedSeedRef> fine_reverse_;
   // The chromosome directory build() validated, every stored view's; slicing
@@ -611,8 +603,8 @@ std::vector<std::uint8_t>& ref_window_buffer();
 void forget_region_window();
 
 // The window of `contig`'s bases over [lo, hi) on the calling thread, `block`
-// for a region block's anchors (realization.cpp block_window); valid until
-// the thread's next window.
+// for a region block's anchors (realization.cpp plan_and_realize_packets);
+// valid until the thread's next window.
 inline ::fa::cpu::engine::ReferenceWindow reference_window(
     const DnaContext& context, int contig, std::int64_t lo, std::int64_t hi,
     bool block = false) {
@@ -1024,8 +1016,7 @@ DnaPlacementChainStatus contig_lane_refusal(
     const std::vector<RetainedSeedRef>& seeds,
     const std::vector<std::uint8_t>& query, int read_length);
 
-// Sorts a pool by (r, q, span), flags descending, and keeps the first anchor of
-// each (r, q, span), so the tandem flag survives.
+// Sorts a pool by (r, q, span) and keeps the first anchor of each.
 void sort_unique_pool_anchors(std::vector<chaining::Anchor>& anchors);
 
 // Writes `chain` of `chained` into `record` as its primary: the anchors, the
@@ -1183,9 +1174,10 @@ void dna_project_map_only_secondaries(
 
 /**** ordered_anchor_path ****/
 // The anchor path of one block and the pre-DP control minimap2's mm_align1
-// applies to it: k-mer center adjustment, terminal DP windows, bad-seed
-// filtering and the verified realization geometry. No DP runs here; the
-// geometry planner reads bases only to test gaps against the certificate.
+// applies to it: k-mer center adjustment, terminal DP windows, the bad-seed
+// filter, the register test and the verified realization geometry. Bases are
+// read for the certificate and the register test, whose scores are the only DP
+// run here.
 //
 // Anchor coordinates are exact k-mer starts. minimap2 stores a minimizer end
 // and mm_adjust_minier() subtracts k/2 to reach the center;
@@ -1236,6 +1228,7 @@ struct OrderedAnchorPath {
   AnchorWindow selected;
   std::size_t realization_begin = 0;
   std::size_t realization_end = 0;
+  std::size_t filtered_end = 0; // where the last bad-seed filter ended
 };
 
 enum class ValidationCode : std::uint8_t {
@@ -1281,12 +1274,14 @@ struct NormalizationControl {
   bool trim_right = true;
 };
 
-// Pre-DP normalization as minimap2's mm_fix_bad_ends, mm_filter_bad_seeds and
+// Pre-DP normalization as minimap2's mm_fix_bad_ends and
 // mm_filter_bad_seeds_alt, in place: the trimmed range is written to `path`
-// and the bad-seed filters, which always run, flag anchors ANCHOR_IGNORE /
-// ANCHOR_LONG_JOIN in its window. End trimming is enabled per side. `path`
-// must pass validate(); a window after a cut of a valid one does, since the
-// filters add only known flags. Only the control is checked here.
+// and the anchors between long gaps are flagged
+// ANCHOR_IGNORE / ANCHOR_LONG_JOIN in its window. minimap2's
+// mm_filter_bad_seeds, for gaps that cancel, does not run: drop_registers()
+// asks ksw2 instead. End trimming is enabled per side. `path` must pass
+// validate(); a window after a cut of a valid one does, since only known flags
+// are added. Only the control is checked here.
 ValidationResult normalize_for_realization(OrderedAnchorPath& path,
                                            const NormalizationControl& control);
 
@@ -1305,13 +1300,32 @@ enum class GeometryStepKind : std::uint8_t {
   Piece,
 };
 
+// A run of retained anchors on one diagonal, laid ungapped: what it loses, all
+// of it between its k-mers, and its gaps that failed the certificate.
+struct RunLoss {
+  std::int64_t loss = 0;
+  int failing_gaps = 0;
+};
+
+// A register: the retained anchors first..last, in one run or in runs the fill
+// row joins on its first gap piece.
+struct Register {
+  std::size_t first = 0;
+  std::size_t last = 0;
+  std::size_t head_last = 0;  // the last anchor of its first run
+  std::size_t tail_first = 0; // the first anchor of its last run
+  int spread = 0;             // its largest distance from its first diagonal
+};
+
 struct GeometryRegion {
   std::size_t first = 0; // selected index of its first retained anchor
   std::size_t last = 0;  // selected index of its last retained anchor
   int anchors = 0;       // retained anchors in it
+  // Every gap passed the certificate, and the region is a corner.
   bool verified = false;
-  // Gaps that failed the certificate, counting all of them.
-  int failing_gaps = 0;
+  RunLoss loss;
+  std::size_t gap_begin = 0; // verified: its gaps in GeometryPlan::gaps
+  std::size_t gap_count = 0;
 };
 
 // One executor call, in path order. Consecutive steps abut and tile
@@ -1352,7 +1366,7 @@ struct GeometryStretch {
   int pieces = 0;
   int query_bases = 0;    // center(end corner) - center(start corner)
   int lone_anchors = 0;   // regions of one retained anchor inside it
-  int failed_regions = 0; // regions of >= 2 anchors with a failing gap
+  int failed_regions = 0; // regions of >= 2 anchors, a gap failing or crossed
   int failed_anchors = 0; // the retained anchors of those regions
   int failed_bases = 0;   // their query span, center to center
   int failing_gaps = 0;   // the gaps in them that failed the certificate
@@ -1374,46 +1388,74 @@ struct GeometryControl {
   // minimap2 opt->min_ksw_len: inside a stretch a piece ends at a retained
   // anchor once both spans since the previous corner reach it.
   int min_ksw_len = 0;
+  // Half of it bounds how far from its corner a stride corner is tested.
+  int max_gap = 0;
+  // A region is laid out once a kept corner starts this far past it.
+  int look_ahead = 0;
+  // DpMapOpt::max_sw_mat: a fill over it is not run.
+  std::int64_t max_sw_mat = 0;
 };
 
-// Inputs of the ungapped certificate, borrowed for the call. The ungapped
-// alignment of an L-base gap is optimal when its score S0 reaches
-// (L - 1) * a - 2 * g(1): a gapped alignment of two equal-length windows keeps
-// at most L - 1 match columns and pays two one-base gaps. L < 2 always passes.
-// This allows up to 3 mismatches per gap with map-hifi scoring, 2 with map-ont.
-struct GapCertificate {
+// The fill row and the bases it scores, borrowed for the call.
+struct FillRow {
   const std::uint8_t* query = nullptr;  // the whole oriented query (anchor.q)
-  // The chromosome's bases under the block's anchors, at anchor.r.
+  // The chromosome's bases around the block's anchors, at anchor.r.
   ::fa::cpu::engine::ReferenceWindow target;
   // ksw2_simple_mat(a, b, sc_ambi): N scores sc_ambi, even against N.
   std::array<std::int8_t, 25> matrix{};
-  int match = 0;        // a
-  int one_base_gap = 0; // g(1) = min(q + e, q2 + e2)
+  int match = 0;    // a
+  int mismatch = 0; // b
+  // g(l) = min(q + e * l, q2 + e2 * l); e2 may be 0.
+  int gap_open1 = 0;
+  int gap_extend1 = 0;
+  int gap_open2 = 0;
+  int gap_extend2 = 0;
 };
 
 // Plans the verified geometry of one normalized block, left to right:
-//   1. interior anchors flagged ANCHOR_IGNORE or ANCHOR_TANDEM are skipped, as
-//      in minimap2; the first and last anchors never are;
+//   1. interior anchors flagged ANCHOR_IGNORE are skipped, as in minimap2; the
+//      first and last anchors never are. drop_registers() flags the interior
+//      registers that ksw2 disproves (align.cpp, kernel_packets), and the first
+//      anchor after each ANCHOR_LONG_JOIN;
 //   2. the retained anchors are cut into regions, and each region of two or
 //      more anchors is tested gap by gap, a gap being the bases between
 //      consecutive k-mers, [p.q_end(), n.q); bases of skipped anchors inside a
 //      gap are tested like any other;
-//   3. a verified region becomes a Verified step, neighbouring verified
+//   3. a verified region that the register test disproves between its
+//      neighbouring corners is crossed: it counts as failed;
+//   4. a verified region becomes a Verified step, neighbouring verified
 //      regions are joined by a Seam, and everything else is a stretch cut into
-//      Pieces by minimap2's loop.
-// Regions are laid out one at a time, only as far as the steps asked for, so
-// a caller that stops at a Z-drop, as minimap2's mm_align1 loop breaks there,
-// plans nothing past it. `path` must be valid normalize_for_realization
-// output; nothing is re-checked.
+//      Pieces by minimap2's loop, which passes over a run that the test
+//      disproves.
+// Steps are laid out one region at a time, only as far as they are asked for,
+// so a caller that stops at a Z-drop, as minimap2's mm_align1 loop breaks
+// there, lays out nothing past it. Regions are cut and tested look_ahead ahead
+// of that, and registers as far ahead as the regions need; a region laid out is
+// not tested again. `path` must be valid normalize_for_realization output,
+// whose anchors are flagged in place; nothing is re-checked.
 class GeometryPlanner {
 public:
-  GeometryPlanner(const OrderedAnchorPath& path, const GeometryControl& control,
-                  const GapCertificate& certificate, GeometryPlan& plan);
+  // The steps and their tests read `block`, the bases the anchors span; the
+  // register pass sees what `row` holds past them.
+  GeometryPlanner(OrderedAnchorPath& path, const GeometryControl& control,
+                  const FillRow& row,
+                  const ::fa::cpu::engine::ReferenceWindow& block,
+                  GeometryPlan& plan);
   // True once plan.steps holds step `s`; false when the block ends before it.
   bool reach(std::size_t s);
+  // For a fill `s` that failed. When it crosses anchors the register test took
+  // out, they are given back, never to be tested again, and the block is laid
+  // out again from the fill's left corner, step `s` on. False when it crosses
+  // none.
+  bool give_back(std::size_t s);
 
 private:
-  bool skipped(std::size_t i) const;
+  // The register test, run until anchor `i` is settled.
+  void drop_registers(std::size_t i);
+  void scan_region();
+  bool cross(std::size_t left, const GeometryRegion& run, std::size_t next,
+             std::size_t right);
+  std::size_t cross_stride(std::size_t corner, std::size_t i, std::size_t end);
   GeometryStep fill(GeometryStepKind kind, std::size_t left,
                     std::size_t right) const;
   void emit_stretch(std::size_t start, std::size_t end,
@@ -1421,18 +1463,23 @@ private:
   // Lays out the next region; false once the block is laid out.
   bool advance();
 
-  const OrderedAnchorPath& path_;
+  OrderedAnchorPath& path_;
   const GeometryControl control_;
-  const GapCertificate& certificate_;
+  const FillRow& register_row_;
+  FillRow row_; // on `block`
   GeometryPlan& plan_;
-  std::size_t begin_ = 0;
-  std::size_t last_ = 0;
-  std::size_t next_ = 0;  // the next anchor the region scan reads
-  GeometryRegion open_;   // the region the scan is growing
-  bool done_ = false;
-  // The block's first anchor or the last anchor of the verified region laid
-  // out last; `pending` collects the unverified regions since then, which
-  // belong to the next stretch.
+  const std::size_t last_;
+  std::size_t read_;                // the anchor drop_registers() reads next
+  std::vector<Register> registers_; // its stack
+  // The registers at the bottom of it that stay; the first is never tested.
+  std::size_t settled_ = 1;
+  std::size_t scan_; // the anchor scan_region() reads next
+  std::vector<GeometryRegion> regions_;
+  std::vector<std::size_t> kept_; // its stack of corners, in regions_
+  std::size_t next_ = 0;          // the region advance() lays out next
+  // The block's first anchor, the last anchor of the verified region laid out
+  // last, or the corner give_back() starts from; `pending` collects the
+  // unverified regions since then, which belong to the next stretch.
   std::size_t corner_ = 0;
   bool previous_verified_ = false;
   GeometryStretch pending_;
@@ -1898,7 +1945,8 @@ struct DnaGeometryWork {
   std::int64_t stretch_bases = 0;  // those stretches' query bases
 
   // Regions of two or more anchors that went to a stretch because a gap failed
-  // the certificate: their anchors, query bases and failing gaps.
+  // the certificate or the region was crossed: their anchors, query bases and
+  // failing gaps.
   int failed_regions = 0;
   int failed_region_anchors = 0;
   std::int64_t failed_region_bases = 0;

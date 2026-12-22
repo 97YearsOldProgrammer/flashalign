@@ -181,6 +181,13 @@ DpLocalScoreResult dp_local_score(const uint8_t* qseq, int qlen,
                                   const int8_t* mat, int gap_open,
                                   int gap_extend);
 
+// Score only, dual affine, exact and with no matrix cap: all of the query against all of
+// the target, or with `target_used` against a prefix of it, whose length is written there,
+// stopped by `zdrop`. KSW_NEG_INF when the band or the stop leaves no such path.
+int dp_score(const int8_t* mat, int gap_open1, int gap_extend1, int gap_open2,
+             int gap_extend2, int qlen, const uint8_t* qseq, int tlen,
+             const uint8_t* tseq, int w, int zdrop, int* target_used);
+
 // Flank extension (5' if to_left, else 3'), as mm_align1: narrow band, EXTZ_ONLY, end bonus
 // and Z-drop. ksw2 backtracks from the max cell unless mqe + end_bonus beats it
 // (reach_end). The left flank is aligned reversed with RIGHT | REV_CIGAR, so its CIGAR

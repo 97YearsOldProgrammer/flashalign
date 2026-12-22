@@ -91,8 +91,6 @@ bool RetainedSeedDensity::build(
     const std::vector<std::uint32_t>* fine_reverse_slots,
     const std::vector<std::uint8_t>* readmitted) {
   entries_.clear();
-  forward_.clear();
-  reverse_.clear();
   fine_forward_.clear();
   fine_reverse_.clear();
   validated_offsets_ = nullptr;
@@ -109,8 +107,6 @@ bool RetainedSeedDensity::build(
   const std::size_t reverse_count = reverse ? reverse->size() : 0;
   const std::size_t input_seed_records = forward_count + reverse_count;
   entries_.reserve(input_seed_records);
-  forward_.reserve(forward_count);
-  reverse_.reserve(reverse_count);
 
   // Captured IDs already number the keys. Other callers use the flat map.
   const bool slot_keyed =
@@ -152,8 +148,7 @@ bool RetainedSeedDensity::build(
       by_key[static_cast<std::int64_t>(key)] = entry_index;
   };
   bool valid = true;
-  auto ingest = [&](const std::vector<ChainWindowRetainedSeed>* input,
-                    std::vector<RetainedSeedRef>& output) {
+  auto ingest = [&](const std::vector<ChainWindowRetainedSeed>* input) {
     if (input == nullptr) return;
     for (const ChainWindowRetainedSeed& retained : *input) {
       if (!retained.view.found()) {
@@ -187,14 +182,11 @@ bool RetainedSeedDensity::build(
         }
       }
       entries_[entry_index].retained = true;
-      output.push_back(
-          RetainedSeedRef{retained.seed.read_pos, entry_index,
-                          retained.seed.z, retained.rescued});
       if (retained.rescued) entries_[entry_index].rescued = true;
     }
   };
-  ingest(forward, forward_);
-  ingest(reverse, reverse_);
+  ingest(forward);
+  ingest(reverse);
   if (!valid) return false;
 
   // Per strand, the rescued vote seeds by (read_pos, key).
@@ -209,8 +201,6 @@ bool RetainedSeedDensity::build(
     std::sort(rescued[strand].begin(), rescued[strand].end());
   }
 
-  // Per strand, the tandem fine seeds by (read_pos, key).
-  std::vector<std::pair<int, std::uint64_t>> tandem_seeds[2];
   fine_entry_.clear();
   auto ingest_fine = [&](const std::vector<QuerySeed>* input,
                          const std::vector<std::uint32_t>* slots, int strand,
@@ -302,33 +292,14 @@ bool RetainedSeedDensity::build(
               strand == 0 ? seed.read_pos
                           : static_cast<int>(readmitted->size()) - index.k() -
                                 seed.read_pos)] != 0;
-      const bool tandem = query_seed_has_tandem_neighbor(*input, position);
       output.push_back(
-          RetainedSeedRef{seed.read_pos, entry_index, seed.z, twin || marked,
-                          tandem});
+          RetainedSeedRef{seed.read_pos, entry_index, seed.z, twin || marked});
       if (twin || marked) entries_[entry_index].rescued = true;
-      if (tandem) tandem_seeds[strand].emplace_back(seed.read_pos, seed.key);
     }
   };
   ingest_fine(fine_forward, fine_forward_slots, 0, fine_forward_);
   ingest_fine(fine_reverse, fine_reverse_slots, 1, fine_reverse_);
-  if (!valid) return false;
-
-  std::vector<RetainedSeedRef>* vote_refs[2] = {&forward_, &reverse_};
-  for (int strand = 0; strand < 2; ++strand) {
-    std::vector<std::pair<int, std::uint64_t>>& tandem = tandem_seeds[strand];
-    if (tandem.empty()) continue;
-    std::sort(tandem.begin(), tandem.end());
-    // A vote seed's ref is at its input's place (a skipped one fails the
-    // build), whose key it reads.
-    std::vector<RetainedSeedRef>& refs = *vote_refs[strand];
-    for (std::size_t at = 0; at < refs.size(); ++at)
-      refs[at].tandem = std::binary_search(
-          tandem.begin(), tandem.end(),
-          std::make_pair(refs[at].read_pos, (*votes[strand])[at].seed.key));
-  }
-
-  return true;
+  return valid;
 }
 
 void RetainedSeedDensity::release_excess_for_read(std::size_t read_len) {
@@ -337,8 +308,6 @@ void RetainedSeedDensity::release_excess_for_read(std::size_t read_len) {
     if (buffer.capacity() > retain) std::decay_t<decltype(buffer)>().swap(buffer);
   };
   release(entries_);
-  release(forward_);
-  release(reverse_);
   release(fine_forward_);
   release(fine_reverse_);
   release(fine_entry_);

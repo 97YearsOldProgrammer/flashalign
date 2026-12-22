@@ -500,6 +500,7 @@ bool plan_block_split(const DnaContext& context, BlockPlan& plan,
                                 plan.path.selected.size() - start};
   continuation.path.realization_begin = 0;
   continuation.path.realization_end = continuation.path.selected.size();
+  continuation.path.filtered_end = original_end - start;
   split.has_continuation = true;
   return true;
 }
@@ -510,26 +511,6 @@ int unit_forward_begin(const Unit& unit, int read_length) {
 
 int unit_forward_end(const Unit& unit, int read_length) {
   return unit.reverse ? read_length - unit.oriented_begin : unit.oriented_end;
-}
-
-// The bases a block reads, [lowest anchor r, highest r + span): every step
-// runs between anchor centres and every gap the certificate tests lies
-// between two anchors on one diagonal.
-::fa::cpu::engine::ReferenceWindow block_window(const DnaContext& context,
-                                                const BlockPlan& plan) {
-  std::int64_t lo = 0;
-  std::int64_t hi = 0;
-  if (context.ref.packed && !plan.path.selected.empty()) {
-    lo = std::numeric_limits<std::int64_t>::max();
-    for (std::size_t i = 0; i < plan.path.selected.size(); ++i) {
-      const chaining::Anchor& anchor = plan.path.selected[i];
-      lo = std::min<std::int64_t>(lo, anchor.r);
-      hi = std::max<std::int64_t>(
-          hi, static_cast<std::int64_t>(anchor.r) + anchor.span);
-    }
-  }
-  return dna::reference_window(context, plan.chromosome, lo, hi,
-                               /*block=*/true);
 }
 
 } // namespace
@@ -550,8 +531,6 @@ bool plan_and_realize_packets(const DnaContext& context,
                               BlockSplit& split) {
   const auto& query =
       plan.reverse ? *request.reverse_query : *request.forward_query;
-  const ::fa::cpu::engine::ReferenceWindow reference =
-      block_window(context, plan);
   const DpScoringParams scoring = fill_dp_scoring(context.opts);
   ::fa::cpu::DpMapOpt map_opt;
   map_opt.bw = context.opts.cigar_dp_bw;
@@ -559,16 +538,34 @@ bool plan_and_realize_packets(const DnaContext& context,
   ordered::GeometryControl control;
   control.normal_long_band = map_opt.bw_long_eff();
   control.min_ksw_len = context.opts.cigar_dp_min_ksw_len;
+  control.max_gap = std::max(1, context.opts.cigar_dp_max_gap);
+  // A contig may split hundreds of times: what lies far past a cut, tested
+  // once with the first segment, waits until its own layout is near.
+  control.look_ahead = plan.split_continuation
+                           ? control.max_gap
+                           : std::numeric_limits<int>::max();
+  control.max_sw_mat = map_opt.max_sw_mat;
   // The same matrix the ksw2 executor uses.
-  ordered::GapCertificate certificate;
-  certificate.query = query.data();
-  certificate.target = reference;
-  ::fa::cpu::ksw2_simple_mat(certificate.matrix.data(), scoring.match,
+  ordered::FillRow row;
+  row.query = query.data();
+  ::fa::cpu::ksw2_simple_mat(row.matrix.data(), scoring.match,
                              scoring.mismatch, scoring.ambi);
-  certificate.match = scoring.match;
-  certificate.one_base_gap = std::min(scoring.gap_open1 + scoring.gap_extend1,
-                                      scoring.gap_open2 + scoring.gap_extend2);
-  ordered::GeometryPlanner planner(plan.path, control, certificate,
+  row.match = scoring.match;
+  row.mismatch = scoring.mismatch;
+  row.gap_open1 = scoring.gap_open1;
+  row.gap_extend1 = scoring.gap_extend1;
+  row.gap_open2 = scoring.gap_open2;
+  row.gap_extend2 = scoring.gap_extend2;
+  // Every step lies between two anchors. The register pass sees max_gap past
+  // them.
+  const std::int64_t anchors_begin = plan.path.selected.front().r;
+  const std::int64_t anchors_end = plan.path.selected.back().r_end();
+  row.target = dna::reference_window(
+      context, plan.chromosome, anchors_begin - control.max_gap,
+      anchors_end + control.max_gap, /*block=*/true);
+  const ::fa::cpu::engine::ReferenceWindow reference{
+      row.target.ptr(anchors_begin), anchors_begin, anchors_end};
+  ordered::GeometryPlanner planner(plan.path, control, row, reference,
                                    plan.geometry);
   plan.query_begin_cut = plan.geometry.initial_query_cursor;
   plan.query_end_cut = plan.geometry.final_query_cursor;
@@ -607,7 +604,7 @@ bool plan_and_realize_packets(const DnaContext& context,
     probe_gate.min_count = kDnaInvLocalMinAnchors;
   }
   // Each step runs once laid out; a Z-drop leaves the rest unplanned.
-  for (std::size_t s = 0; planner.reach(s); ++s) {
+  for (std::size_t s = 0; planner.reach(s);) {
     const ordered::GeometryStep& step = plan.geometry.steps[s];
     const int q_span = step.query_end - step.query_begin;
     const int r_span = step.target_end - step.target_begin;
@@ -676,6 +673,8 @@ bool plan_and_realize_packets(const DnaContext& context,
         outcome.kind == realization::OutcomeKind::PureInsertion ||
         outcome.kind == realization::OutcomeKind::PureDeletion;
     if (!successful) {
+      if (planner.give_back(s))
+        continue;
       if (outcome.kind == realization::OutcomeKind::SplitRequested) {
         if (plan_block_split(context, plan, step, outcome, q_cursor, r_cursor,
                              split))
@@ -690,6 +689,7 @@ bool plan_and_realize_packets(const DnaContext& context,
     plan.interior_score += outcome.alignment.score;
     q_cursor = step.query_end;
     r_cursor = step.target_end;
+    ++s;
   }
   // The steps tile the block, so the cursor must end at the end cut.
   if (q_cursor != plan.query_end_cut || r_cursor != plan.target_end_cut) {

@@ -22,10 +22,41 @@
 // dp_fill_gap().
 //
 // The anchors are the dense chain's path inside the block after
-// mm_fix_bad_ends and filter_bad_seeds, in chain order. An interior anchor
-// flagged ANCHOR_IGNORE or ANCHOR_TANDEM is skipped as in minimap2; the first
+// mm_fix_bad_ends, filter_bad_seeds_alt and drop_registers, in chain order. An
+// interior anchor flagged ANCHOR_IGNORE is skipped as in minimap2; the first
 // and last anchors never are. Every corner is a k-mer center, as minimap2's
 // mm_adjust_minier.
+//
+// The register test asks ksw2 whether a stretch T of anchors between two
+// diagonal changes is worth them. a and b are the changes from the kept anchors
+// before it to T and from T to the ones after it, and an event of n costs
+//
+//   c(n) = min(g(n), 4 * (A + B)),   A, B the fill row's match and mismatch.
+//
+// T is dropped when an extension over T's bases, forward from the diagonal
+// before it or backward from the one after it, ends on a diagonal at distance
+// m from the other side with
+//
+//   score - c(m) > S(T) - c(a) - c(b),   S(T) T's score on its own path.
+//
+// The band is the longest gap that c(a) + c(b) - c(a + b) pays for, short of
+// T's own diagonal, so the rival is a path T's anchors do not lie on. The test
+// runs at three places:
+//
+// - a register, runs of anchors joined by steps that the fill row prices on
+//   its first gap piece, between its neighbours, over the block
+//   (drop_registers); a dropped one's anchors are skipped and the fill across
+//   them is a long join;
+// - a verified region (below) between its neighbouring corners, after a split
+//   only until a kept one starts max_gap past it;
+// - the run that a stride corner of a stretch opens, between the last corner
+//   and the next anchor.
+//
+// The last two only stop being corners: a fill crosses them. T is kept where
+// the fill across it would be over the matrix cap, and is never tested at the
+// block's ends. When a fill that crosses anchors taken out here fails, they are
+// given back for good and the block is laid out again from the fill's left
+// corner.
 //
 // A region is a maximal run of consecutive retained anchors on one diagonal;
 // a long join starts a new one. The gap between two neighbouring anchors of a
@@ -47,16 +78,13 @@
 // long join, with the Z-drop test and minimap2's exact pass on a drop
 // (dp_fill_gap).
 //
-// A stretch is everything else: a region with any failing gap, a lone anchor,
-// the material between verified regions that are not neighbours. minimap2's
-// loop cuts it into pieces, each ending at the stretch end, at a long join or
-// at the first retained anchor where both spans since the previous corner reach
-// min_ksw_len. Each piece is one fill, like a seam.
-//
-// ANCHOR_TANDEM marks every anchor of a seed whose query neighbour has the
-// same key, minimap2's MM_SEED_TANDEM. In a tandem array such a seed may sit on
-// the wrong copy and a corner would pin the path there, so flagged interior
-// anchors are skipped and one fill crosses the run.
+// A stretch is everything else: a region with any failing gap or crossed, a
+// lone anchor, the material between verified regions that are not neighbours.
+// minimap2's loop cuts it into pieces, each ending at the stretch end, at a
+// long join or at the first retained anchor where both spans since the previous
+// corner reach min_ksw_len. Each piece is one fill, like a seam. minimap2's
+// MM_SEED_TANDEM skip has no part here: the register test decides whether an
+// anchor on a repeat's copy holds the path.
 //
 // A Z-drop in a fill splits the block at the fill's maximum cell: the prefix
 // is kept and the anchors past the cut form a new segment while at least
@@ -451,7 +479,7 @@ bool packed_consumption(const RawAlignmentResult& raw, int& query_consumed,
 }
 
 // The Verified executor. A verified region lies on one diagonal and each of
-// its gaps passed the ungapped certificate (GapCertificate), so it is scored
+// its gaps passed the ungapped certificate (kernel_packets), so it is scored
 // base by base and emitted as one M run; the commit derives mismatches, cs and
 // MD by replay. No DP, no Z-drop. minimap2 writes the certificate's ceiling
 // with len - 2; len - 1 is the exact bound, and with map-hifi and map-ont

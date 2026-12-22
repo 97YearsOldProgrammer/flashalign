@@ -251,8 +251,7 @@ void build_read_targets(const DnaContext& context,
 // Each target is chained once, over the union of its members' pools. A
 // posting is an anchor when it lies in at least one member's harvest window,
 // whatever its diagonal (placement's admission, on the window before its
-// L / 8 widening), and it is flagged tandem when it is in any of those
-// members' pools.
+// L / 8 widening).
 
 // A member's harvest window [low, high) on its contig (harvest_window) and its
 // expected diagonal.
@@ -380,9 +379,7 @@ void build_target_pool(const DnaContext& context,
       if (admit_low > admit_high) continue;
       anchors.push_back(
           {static_cast<std::int32_t>(reference_position), query_position,
-           seed_length, static_cast<std::int32_t>(anchors.size()),
-           seed.tandem ? static_cast<std::uint32_t>(chaining::ANCHOR_TANDEM)
-                       : 0u});
+           seed_length, static_cast<std::int32_t>(anchors.size())});
     }
   }
 }

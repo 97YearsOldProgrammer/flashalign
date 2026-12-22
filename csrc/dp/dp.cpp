@@ -179,6 +179,25 @@ DpLocalScoreResult dp_local_score(const uint8_t* qseq, int qlen,
   return result;
 }
 
+int dp_score(const int8_t* mat, int gap_open1, int gap_extend1, int gap_open2,
+             int gap_extend2, int qlen, const uint8_t* qseq, int tlen,
+             const uint8_t* tseq, int w, int zdrop, int* target_used) {
+  ksw_arena_t* const km = detail::thread_arena();
+  ksw_arena_reset(km);
+  ksw_extz_t ez{};
+  const bool extend = target_used != nullptr;
+  ksw_extd2_sse(km, qlen, qseq, tlen, tseq, 5, mat,
+                static_cast<int8_t>(gap_open1), static_cast<int8_t>(gap_extend1),
+                static_cast<int8_t>(gap_open2), static_cast<int8_t>(gap_extend2),
+                w, zdrop, /*end_bonus=*/0,
+                KSW_EZ_SCORE_ONLY |
+                    (extend ? KSW_EZ_EXTZ_ONLY : KSW_EZ_APPROX_MAX),
+                &ez); // the corner's score is exact either way
+  if (!extend) return ez.score;
+  *target_used = ez.mqe_t + 1;
+  return ez.mqe;
+}
+
 // Port of minimap2's mm_test_zdrop: re-scores the CIGAR over (qseq, tseq), records the
 // region with the largest diagonal-corrected score drop and returns code 1 when it exceeds
 // opt.zdrop. With an enabled inversion control it also runs the reverse-complement probe

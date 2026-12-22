@@ -121,25 +121,15 @@ PassSlices& pass_slices(std::size_t entries) {
   return slices;
 }
 
-// Sorts the pool by (r, q, span) ascending, flags descending, as a stable LSD
-// radix sort. Flags descend so the std::unique that follows, which keeps the
-// first of equal (r, q, span) anchors, keeps the tandem flag. A pass whose key
-// is the same for every anchor would leave the order as it is and is skipped.
+// Sorts the pool by (r, q, span) ascending, as a stable LSD radix sort. A span
+// pass that would leave the order as it is, every span equal, is skipped.
 void sort_pool_anchors(std::vector<chaining::Anchor>& anchors) {
   if (anchors.size() < 2) return;
   ::fa::cpu::radix::Scratch<chaining::Anchor>& scratch = pool_sort_scratch();
-  const chaining::Anchor first = anchors.front();
-  std::uint32_t flags_differ = 0;
+  const std::int32_t first_span = anchors.front().span;
   std::int32_t span_differ = 0;
-  for (const chaining::Anchor& anchor : anchors) {
-    flags_differ |= anchor.flags ^ first.flags;
-    span_differ |= anchor.span ^ first.span;
-  }
-  if (flags_differ != 0)
-    ::fa::cpu::radix::stable_sort_u32(anchors, scratch,
-                                      [](const chaining::Anchor& anchor) {
-                                        return ~anchor.flags;
-                                      });
+  for (const chaining::Anchor& anchor : anchors)
+    span_differ |= anchor.span ^ first_span;
   if (span_differ != 0)
     ::fa::cpu::radix::stable_sort_u32(
         anchors, scratch,
@@ -308,8 +298,7 @@ PassMember stretch_member(const DnaContext& context,
 // member admits a posting inside its window that lies on the contig and the
 // query, off the read's own diagonal, and whose orientation bit agrees with
 // the lane, so mapping reads no base; no diagonal band is tested. A posting
-// that some member admits gives one anchor, flagged ANCHOR_TANDEM when its
-// seed is (RetainedSeedRef::tandem). Each member's interval_hits,
+// that some member admits gives one anchor. Each member's interval_hits,
 // filtered_hits, deferred_anchors and rescued_anchors are those of a harvest
 // over its window alone. Under the vote per stretch a member admits only from
 // the seeds of its query range, and an interval slices only the seeds of its
@@ -587,12 +576,8 @@ void harvest_group_anchors(
           admitted = true;
         }
         if (!admitted) continue;
-        const bool tandem = seed.tandem;
-        anchors.push_back(
-            {reference_position, query_position, seed_length,
-             static_cast<std::int32_t>(anchors.size()),
-             tandem ? static_cast<std::uint32_t>(chaining::ANCHOR_TANDEM)
-                    : 0u});
+        anchors.push_back({reference_position, query_position, seed_length,
+                           static_cast<std::int32_t>(anchors.size())});
       }
     }
   }

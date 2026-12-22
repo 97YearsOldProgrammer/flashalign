@@ -18,6 +18,14 @@ enum AnchorFlag : uint32_t {
   ANCHOR_IGNORE = 1u << 0,
   ANCHOR_TANDEM = 1u << 1,
   ANCHOR_LONG_JOIN = 1u << 2,
+  // Marks of the DNA register test (dna/dna.h). It took the anchor out: off
+  // the path with ANCHOR_IGNORE, only as a corner without.
+  ANCHOR_CROSSED = 1u << 3,
+  // It set the anchor's ANCHOR_LONG_JOIN.
+  ANCHOR_CROSSED_JOIN = 1u << 4,
+  // Taken out, then given back when the fill across it failed; it is not
+  // tested again.
+  ANCHOR_GIVEN_BACK = 1u << 5,
 };
 
 // `r` and `q` are reference/query coordinates. The recurrence uses pairwise

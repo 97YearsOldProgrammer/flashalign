@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <vector>
 
@@ -16,8 +17,9 @@ namespace ordered_anchor {
 namespace {
 
 constexpr std::uint32_t kKnownAnchorFlags =
-    ::fa::cpu::chaining::ANCHOR_IGNORE | ::fa::cpu::chaining::ANCHOR_TANDEM |
-    ::fa::cpu::chaining::ANCHOR_LONG_JOIN;
+    chaining::ANCHOR_IGNORE | chaining::ANCHOR_LONG_JOIN |
+    chaining::ANCHOR_CROSSED | chaining::ANCHOR_CROSSED_JOIN |
+    chaining::ANCHOR_GIVEN_BACK;
 
 bool anchor_in_bounds(const ::fa::cpu::chaining::Anchor& anchor,
                       int query_length, int target_length) {
@@ -105,78 +107,6 @@ std::vector<std::size_t> collect_long_gaps(const OrderedAnchorPath& path,
   return positions;
 }
 
-void filter_bad_seeds(OrderedAnchorPath& path, int minimum_gap,
-                      int difference_threshold, int maximum_extension_length,
-                      int maximum_extension_count) {
-  const std::size_t begin = path.realization_begin;
-  const std::vector<std::size_t> gaps =
-      collect_long_gaps(path, begin, path.realization_end, minimum_gap);
-  if (gaps.empty())
-    return;
-
-  int maximum = 0;
-  int maximum_start = -1;
-  int maximum_end = -1;
-  for (int k = 0;; ++k) {
-    int gap = 0;
-    int insertions = 0;
-    int deletions = 0;
-    int maximum_difference = 0;
-    int maximum_difference_end = -1;
-
-    if (k == static_cast<int>(gaps.size()) || k >= maximum_end) {
-      if (maximum_end > 0) {
-        for (std::size_t i = gaps[static_cast<std::size_t>(maximum_start)];
-             i < gaps[static_cast<std::size_t>(maximum_end)]; ++i) {
-          path.selected[begin + i].flags |= ::fa::cpu::chaining::ANCHOR_IGNORE;
-        }
-      }
-      maximum = 0;
-      maximum_start = maximum_end = -1;
-      if (k == static_cast<int>(gaps.size()))
-        break;
-    }
-
-    const std::size_t i = gaps[static_cast<std::size_t>(k)];
-    const auto& anchor = path.selected[begin + i];
-    const auto& previous = path.selected[begin + i - 1];
-    gap = (anchor.q - previous.q) - (anchor.r - previous.r);
-    if (gap > 0)
-      insertions += gap;
-    else
-      deletions += -gap;
-    const int query_start = previous.q;
-    const int target_start = previous.r;
-    for (int l = k + 1;
-         l < static_cast<int>(gaps.size()) && l <= k + maximum_extension_count;
-         ++l) {
-      const std::size_t j = gaps[static_cast<std::size_t>(l)];
-      const auto& next = path.selected[begin + j];
-      if (next.q - query_start > maximum_extension_length ||
-          next.r - target_start > maximum_extension_length)
-        break;
-      const auto& next_previous = path.selected[begin + j - 1];
-      gap = (next.q - next_previous.q) - (next.r - next_previous.r);
-      if (gap > 0)
-        insertions += gap;
-      else
-        deletions += -gap;
-      const int difference =
-          insertions + deletions - std::abs(insertions - deletions);
-      if (maximum_difference < difference) {
-        maximum_difference = difference;
-        maximum_difference_end = l;
-      }
-    }
-    if (maximum_difference > difference_threshold &&
-        maximum_difference > maximum) {
-      maximum = maximum_difference;
-      maximum_start = k;
-      maximum_end = maximum_difference_end;
-    }
-  }
-}
-
 void filter_bad_seeds_alt(OrderedAnchorPath& path, int minimum_gap,
                           int maximum_extension) {
   const std::size_t begin = path.realization_begin;
@@ -215,9 +145,9 @@ void filter_bad_seeds_alt(OrderedAnchorPath& path, int minimum_gap,
     if (l > k + 1) {
       const std::size_t end = gaps[l - 1];
       for (std::size_t j = gaps[k]; j < end; ++j) {
-        path.selected[begin + j].flags |= ::fa::cpu::chaining::ANCHOR_IGNORE;
+        path.selected[begin + j].flags |= chaining::ANCHOR_IGNORE;
       }
-      path.selected[begin + end].flags |= ::fa::cpu::chaining::ANCHOR_LONG_JOIN;
+      path.selected[begin + end].flags |= chaining::ANCHOR_LONG_JOIN;
     }
     k = l;
   }
@@ -285,7 +215,7 @@ ValidationResult normalize_for_realization(OrderedAnchorPath& path,
     for (std::size_t i = original_begin + 1; i + 1 < original_end; ++i) {
       const auto& anchor = path.selected[i];
       const auto& previous = path.selected[i - 1];
-      if ((anchor.flags & ::fa::cpu::chaining::ANCHOR_LONG_JOIN) != 0)
+      if ((anchor.flags & chaining::ANCHOR_LONG_JOIN) != 0)
         break;
       const int target_length = anchor.r - previous.r;
       const int query_length = anchor.q - previous.q;
@@ -308,7 +238,7 @@ ValidationResult normalize_for_realization(OrderedAnchorPath& path,
     for (std::size_t i = original_end - 2; i > begin; --i) {
       const auto& anchor = path.selected[i];
       const auto& next = path.selected[i + 1];
-      if ((next.flags & ::fa::cpu::chaining::ANCHOR_LONG_JOIN) != 0)
+      if ((next.flags & chaining::ANCHOR_LONG_JOIN) != 0)
         break;
       const int target_length = next.r - anchor.r;
       const int query_length = next.q - anchor.q;
@@ -330,13 +260,13 @@ ValidationResult normalize_for_realization(OrderedAnchorPath& path,
       path.realization_end = end;
   }
 
-  // minimap2's constants for non-splice long reads.
-  filter_bad_seeds(path, /*minimum_gap=*/10,
-                   /*difference_threshold=*/40,
-                   /*maximum_extension_length=*/control.max_gap >> 1,
-                   /*maximum_extension_count=*/10);
-  filter_bad_seeds_alt(path, /*minimum_gap=*/30,
-                       /*maximum_extension=*/control.max_gap >> 1);
+  // minimap2's constants for non-splice long reads. A continuation that ends
+  // where the last filter did has its flags already: a group is a chain of
+  // links between neighbouring long gaps, so a suffix holds no new one.
+  if (path.realization_end != path.filtered_end)
+    filter_bad_seeds_alt(path, /*minimum_gap=*/30,
+                         /*maximum_extension=*/control.max_gap >> 1);
+  path.filtered_end = path.realization_end;
   return {};
 }
 
@@ -344,39 +274,299 @@ namespace {
 
 // adjusted_endpoint() shifts both axes equally, so raw and adjusted
 // coordinates lie on the same diagonal.
-int anchor_diagonal(const ::fa::cpu::chaining::Anchor& anchor) {
-  return anchor.r - anchor.q;
+int diagonal(const OrderedAnchorPath& path, std::size_t i) {
+  return path.selected[i].r - path.selected[i].q;
 }
 
-// The ungapped certificate over one gap of `length` bases (GapCertificate).
-bool certified_gap(const std::uint8_t* query, const std::uint8_t* target,
-                   int length, const GapCertificate& certificate) {
-  if (length < 2)
-    return true;
-  std::int64_t ungapped = 0;
-  for (int i = 0; i < length; ++i) {
-    const std::size_t q = query[i] > 4 ? 4 : query[i];
-    const std::size_t t = target[i] > 4 ? 4 : target[i];
-    ungapped += certificate.matrix[q * 5 + t];
+// Skipped as in minimap2; never the block's first anchor or its last.
+bool skipped(const OrderedAnchorPath& path, std::size_t i) {
+  return i != path.realization_begin && i + 1 != path.realization_end &&
+         (path.selected[i].flags & chaining::ANCHOR_IGNORE) != 0;
+}
+
+bool long_join(const OrderedAnchorPath& path, std::size_t i) {
+  return (path.selected[i].flags & chaining::ANCHOR_LONG_JOIN) != 0;
+}
+
+bool given_back(const OrderedAnchorPath& path, std::size_t first,
+                std::size_t last) {
+  for (std::size_t i = first; i <= last; ++i)
+    if ((path.selected[i].flags & chaining::ANCHOR_GIVEN_BACK) != 0)
+      return true;
+  return false;
+}
+
+// Whether the fill between two anchors is over the matrix cap: the block
+// splits there, so both stay corners.
+bool over_cap(const OrderedAnchorPath& path, const GeometryControl& control,
+              std::size_t left, std::size_t right) {
+  const auto& lo = path.selected[left];
+  const auto& hi = path.selected[right];
+  return static_cast<std::int64_t>(hi.q - lo.q) * (hi.r - lo.r) >
+         control.max_sw_mat;
+}
+
+// The fill row's g(n).
+std::int64_t gap_cost(std::int64_t n, const FillRow& row) {
+  if (n == 0)
+    return 0;
+  return std::min(row.gap_open1 + row.gap_extend1 * n,
+                  row.gap_open2 + row.gap_extend2 * n);
+}
+
+// The price of a diagonal change of n: a gap's, at most four mismatches'.
+std::int64_t event_cost(std::int64_t n, const FillRow& row) {
+  return std::min<std::int64_t>(gap_cost(std::abs(n), row),
+                                4 * (row.match + row.mismatch));
+}
+
+// The longest gap that costs no more than `x`, or `limit`.
+int gap_reach(std::int64_t x, std::int64_t limit, const FillRow& row) {
+  std::int64_t reach = 0;
+  if (x >= row.gap_open1)
+    reach = (x - row.gap_open1) / row.gap_extend1;
+  if (x >= row.gap_open2)
+    reach = row.gap_extend2 == 0
+                ? limit
+                : std::max(reach, (x - row.gap_open2) / row.gap_extend2);
+  return static_cast<int>(std::min(reach, limit));
+}
+
+// What query bases [begin, end) lose against matching all, laid ungapped on
+// diagonal `d`; it stops past `limit`.
+std::int64_t
+ungapped_loss(const FillRow& row, int begin, int end, int d,
+              std::int64_t limit = std::numeric_limits<std::int64_t>::max()) {
+  std::int64_t loss = 0;
+  for (std::int64_t q = begin; q < end && loss <= limit; ++q) {
+    const int x = std::min<int>(row.query[q], 4);
+    const int y = std::min<int>(row.target.at(q + d), 4);
+    loss += row.match - row.matrix[static_cast<std::size_t>(x * 5 + y)];
   }
-  const std::int64_t max_gapped =
-      static_cast<std::int64_t>(length - 1) * certificate.match -
-      static_cast<std::int64_t>(2) * certificate.one_base_gap;
-  return ungapped >= max_gapped;
+  return loss;
+}
+
+// The run of retained anchors first..last on one diagonal. `gaps`, when given,
+// gets every gap, from the run's first center.
+RunLoss run_loss(const OrderedAnchorPath& path, const FillRow& row,
+                 std::size_t first, std::size_t last,
+                 std::vector<::fa::cpu::lr::RegionGap>* gaps = nullptr) {
+  RunLoss run;
+  const int d = diagonal(path, first);
+  const int origin = adjusted_endpoint(path, path.selected[first]).query;
+  int begin = path.selected[first].q_end();
+  for (std::size_t i = first + 1; i <= last; ++i) {
+    if (skipped(path, i))
+      continue;
+    const int end = path.selected[i].q;
+    if (end > begin) {
+      const std::int64_t loss = ungapped_loss(row, begin, end, d);
+      run.loss += loss;
+      // S0 = L * a - loss; a gap of one base always passes.
+      if (end - begin > 1 && loss > row.match + 2 * gap_cost(1, row))
+        ++run.failing_gaps;
+      if (gaps != nullptr)
+        gaps->push_back({begin - origin, end - origin});
+    }
+    begin = path.selected[i].q_end();
+  }
+  return run;
+}
+
+// Whether a path can cross query bases [begin, end) from diagonal `d`, forward
+// from the first or backward from the last, and lose less than `limit`, the
+// price of its net change of diagonal not counted. With R the longest match on
+// any diagonal of the band over x bases, its matches are at most R long. What
+// parts two of them is a mismatch, which covers one base more, a gap's opening,
+// the first gap being free, or an inserted base, which loses its match. So it
+// loses at least (x - 2 R) * min((a + b) / (R + 1), q / R, a).
+bool may_cross(const FillRow& row, int begin, int end, bool forward, int d,
+               int band, std::int64_t limit) {
+  constexpr int kBases = 192; // a run fits a byte
+  constexpr int kWidth = 256;
+  const int width = 2 * band + 1;
+  const int n = std::min(end - begin, kBases);
+  const std::int64_t low =
+      static_cast<std::int64_t>(forward ? begin : end - n) + d - band;
+  if (width > kWidth || low < row.target.lo ||
+      low + n - 1 + width > row.target.hi)
+    return true;
+  const std::int64_t open = std::min<std::int64_t>(
+      {row.gap_open1, row.gap_open2, event_cost(1, row)});
+  std::array<std::uint8_t, kWidth> run{};
+  std::uint8_t longest = 0;
+  std::uint8_t ambiguous = 0;
+  for (int i = 0; i < n; ++i) {
+    const int q = forward ? begin + i : end - 1 - i;
+    const std::uint8_t base = row.query[q];
+    const std::uint8_t* target =
+        row.target.ptr(static_cast<std::int64_t>(q) + d - band);
+    ambiguous |= base;
+    for (int k = 0; k < width; ++k) {
+      run[k] = target[k] == base ? run[k] + 1 : 0;
+      longest = std::max(longest, run[k]);
+      ambiguous |= target[k];
+    }
+    if ((i + 1) % 64 != 0 && i + 1 != n)
+      continue;
+    if (ambiguous > 3)
+      return true; // an N costs less than a mismatch
+    const std::int64_t parted = i + 1 - 2 * longest;
+    if (parted * (row.match + row.mismatch) >= limit * (longest + 1) &&
+        parted * open >= limit * longest && parted * row.match >= limit)
+      return false;
+  }
+  return true;
+}
+
+// ksw2 over the query of anchors first..last: from diagonal `d` forward from
+// their first base, or backward from their last.
+struct Extension {
+  bool reached = false; // it reaches their other end
+  std::int64_t score = 0;
+  int d = 0; // the diagonal it ends on
+};
+
+Extension extend(const OrderedAnchorPath& path, const FillRow& row,
+                 std::size_t first, std::size_t last, bool forward, int d,
+                 int band, std::int64_t zdrop) {
+  Extension out;
+  const int begin = path.selected[first].q;
+  const int end = path.selected[last].q_end();
+  const int n = end - begin;
+  const std::int64_t at = static_cast<std::int64_t>(forward ? begin : end) + d;
+  // Bases the window does not hold disprove nothing.
+  const std::int64_t behind = forward ? at - row.target.lo : row.target.hi - at;
+  const std::int64_t ahead = forward ? row.target.hi - at : at - row.target.lo;
+  if (behind < 0 || ahead < (band > 0 ? 1 : n))
+    return out;
+  // The kernel stops after one cell in a band of 0.
+  if (band == 0) {
+    const std::int64_t loss = ungapped_loss(row, begin, end, d, zdrop);
+    return {loss <= zdrop, static_cast<std::int64_t>(n) * row.match - loss, d};
+  }
+  const int length = static_cast<int>(std::min<std::int64_t>(n + band, ahead));
+  const std::uint8_t* query = row.query + begin;
+  const std::uint8_t* target = row.target.ptr(forward ? at : at - length);
+  std::vector<std::uint8_t> reversed;
+  if (!forward) {
+    reversed.assign(std::make_reverse_iterator(query + n),
+                    std::make_reverse_iterator(query));
+    reversed.insert(reversed.end(), std::make_reverse_iterator(target + length),
+                    std::make_reverse_iterator(target));
+    query = reversed.data();
+    target = query + n;
+  }
+  int used = 0;
+  out.score =
+      ::fa::cpu::dp::dp_score(row.matrix.data(), row.gap_open1, row.gap_extend1,
+                              row.gap_open2, row.gap_extend2, n, query, length,
+                              target, band, static_cast<int>(zdrop), &used);
+  out.reached = out.score != KSW_NEG_INF;
+  out.d = forward ? d + (used - n) : d - (used - n);
+  return out;
+}
+
+// Whether ksw2 disproves T between U, whose last diagonal is `d_u`, and N,
+// whose first is `d_n` (align.cpp, kernel_packets). `corner`: T is one run and
+// the test decides whether it is a corner, not whether it stays on the path.
+// `head` is its first run's loss.
+bool disproved(const OrderedAnchorPath& path, const FillRow& row,
+               const Register& t, const RunLoss& head, std::int64_t d_u,
+               std::int64_t d_n, bool corner) {
+  const std::int64_t a = diagonal(path, t.first) - d_u;
+  const std::int64_t b = d_n - diagonal(path, t.last);
+  const std::int64_t events = event_cost(a, row) + event_cost(b, row);
+  const std::int64_t extra = events - event_cost(a + b, row);
+  if (extra <= 0)
+    return false;
+  const int band_u = gap_reach(extra, std::abs(a) - 1, row);
+  const int band_n = gap_reach(extra, std::abs(b) - 1, row);
+  const auto bases = [&](std::size_t first, std::size_t last) {
+    return path.selected[last].q_end() - path.selected[first].q;
+  };
+  const auto global = [&](std::size_t first, std::size_t last, int band) {
+    const auto& head = path.selected[first];
+    return ::fa::cpu::dp::dp_score(
+        row.matrix.data(), row.gap_open1, row.gap_extend1, row.gap_open2,
+        row.gap_extend2, bases(first, last), row.query + head.q,
+        path.selected[last].r_end() - head.r, row.target.ptr(head.r), band, -1,
+        nullptr);
+  };
+  const auto most = [&](std::size_t first, std::size_t last) {
+    return static_cast<std::int64_t>(bases(first, last)) * row.match;
+  };
+  const auto side = [&](bool forward, std::size_t first, std::size_t last,
+                        int spread, std::int64_t own) {
+    return extend(path, row, first, last, forward,
+                  static_cast<int>(forward ? d_u : d_n),
+                  (forward ? band_u : band_n) + spread,
+                  extra + most(first, last) - own);
+  };
+  const auto may_win = [&](bool forward, std::int64_t limit) {
+    const int band = (forward ? band_u : band_n) + t.spread;
+    return band <= 0 ||
+           may_cross(row, path.selected[t.first].q, path.selected[t.last].q_end(),
+                     forward, static_cast<int>(forward ? d_u : d_n), band, limit);
+  };
+
+  // T's own score: laid ungapped when every gap of it is certified, else
+  // ksw2's along its own diagonals, asked for only when a side crosses the run
+  // next to it.
+  std::int64_t own = most(t.first, t.head_last) - head.loss;
+  const bool one_run = t.head_last == t.last;
+  if (!one_run || head.failing_gaps > 0) {
+    if (one_run && !may_win(true, extra + head.loss) &&
+        !may_win(false, extra + head.loss))
+      return false;
+    // The run's own score sets the stop; laid ungapped it sets a looser one,
+    // tried first.
+    const auto crosses = [&](bool forward, std::size_t first, std::size_t last,
+                             const RunLoss& run) {
+      own = most(first, last) - run.loss;
+      if (!side(forward, first, last, 0, own).reached)
+        return false;
+      if (run.failing_gaps == 0 || (band_u <= 0 && band_n <= 0))
+        return true;
+      own = std::max<std::int64_t>(
+          own, global(first, last,
+                      std::max(1, gap_reach(extra, bases(first, last), row))));
+      return side(forward, first, last, 0, own).reached;
+    };
+    if (!crosses(true, t.first, t.head_last, head) &&
+        !crosses(false, t.tail_first, t.last,
+                 one_run ? head : run_loss(path, row, t.tail_first, t.last)))
+      return false;
+    if (!corner)
+      own = global(t.first, t.last, t.spread + 1);
+  }
+
+  const std::int64_t limit =
+      events - event_cost(d_n - d_u, row) + most(t.first, t.last) - own;
+  const auto wins = [&](bool forward) {
+    if (!may_win(forward, limit))
+      return false;
+    const Extension rival = side(forward, t.first, t.last, t.spread, own);
+    return rival.reached &&
+           rival.score - event_cost((forward ? d_n : d_u) - rival.d, row) >
+               own - events;
+  };
+  return wins(true) || wins(false);
 }
 
 } // namespace
 
-GeometryPlanner::GeometryPlanner(const OrderedAnchorPath& path,
-                                 const GeometryControl& control,
-                                 const GapCertificate& certificate,
-                                 GeometryPlan& plan)
-    : path_(path), control_(control), certificate_(certificate), plan_(plan),
-      begin_(path.realization_begin), last_(path.realization_end - 1),
-      next_(begin_ + 1), open_{begin_, begin_, 1, false, 0}, corner_(begin_) {
+GeometryPlanner::GeometryPlanner(
+    OrderedAnchorPath& path, const GeometryControl& control, const FillRow& row,
+    const ::fa::cpu::engine::ReferenceWindow& block, GeometryPlan& plan)
+    : path_(path), control_(control), register_row_(row), row_(row),
+      plan_(plan), last_(path.realization_end - 1),
+      read_(path.realization_begin), scan_(path.realization_begin),
+      corner_(path.realization_begin) {
   plan_ = GeometryPlan{};
+  row_.target = block;
   const AdjustedEndpoint opening =
-      adjusted_endpoint(path_, path_.selected[begin_]);
+      adjusted_endpoint(path_, path_.selected[corner_]);
   const AdjustedEndpoint closing =
       adjusted_endpoint(path_, path_.selected[last_]);
   plan_.initial_query_cursor = opening.query;
@@ -392,11 +582,156 @@ bool GeometryPlanner::reach(std::size_t s) {
   return true;
 }
 
-// Skipped anchors, as in minimap2; never the first or the last.
-bool GeometryPlanner::skipped(std::size_t i) const {
-  return i != begin_ && i != last_ &&
-         (path_.selected[i].flags & (::fa::cpu::chaining::ANCHOR_IGNORE |
-                                     ::fa::cpu::chaining::ANCHOR_TANDEM)) != 0;
+bool GeometryPlanner::give_back(std::size_t s) {
+  const std::size_t left =
+      s > 0 ? plan_.steps[s - 1].selected_index : path_.realization_begin;
+  const std::size_t right = plan_.steps[s].selected_index;
+  const auto crossed = [&](std::size_t i) {
+    return (path_.selected[i].flags & chaining::ANCHOR_CROSSED) != 0;
+  };
+  std::size_t any = left + 1;
+  while (any < right && !crossed(any))
+    ++any;
+  if (any == right)
+    return false;
+  for (std::size_t i = left + 1; i <= right; ++i) {
+    std::uint32_t& flags = path_.selected[i].flags;
+    if ((flags & chaining::ANCHOR_CROSSED_JOIN) != 0)
+      flags &= ~(chaining::ANCHOR_CROSSED_JOIN | chaining::ANCHOR_LONG_JOIN);
+    if (i < right && crossed(i)) {
+      flags &= ~(chaining::ANCHOR_CROSSED | chaining::ANCHOR_IGNORE);
+      flags |= chaining::ANCHOR_GIVEN_BACK;
+    }
+  }
+  plan_.steps.resize(s);
+  corner_ = left;
+  previous_verified_ =
+      s > 0 && plan_.steps[s - 1].kind == GeometryStepKind::Verified;
+  pending_ = GeometryStretch{};
+  regions_.clear();
+  kept_.clear();
+  next_ = 0;
+  scan_ = left + 1;
+  return true;
+}
+
+// Cuts the retained anchors into registers and tests them, left to right with a
+// stack of the kept, until anchor `i` is settled: before N is pushed, the top
+// is tested between the one under it and N, and popped while it fails. Once the
+// fill from the one under it to N is over the matrix cap, as it then is to
+// every later N, a register stays, and all under it.
+void GeometryPlanner::drop_registers(std::size_t i) {
+  while (read_ <= last_ &&
+         i >= (settled_ < registers_.size() ? registers_[settled_].first
+                                            : read_)) {
+    const std::size_t n = read_++;
+    if (skipped(path_, n))
+      continue;
+    if (!registers_.empty()) {
+      Register& open = registers_.back();
+      const std::int64_t step = std::abs(static_cast<std::int64_t>(
+          diagonal(path_, n) - diagonal(path_, open.last)));
+      if (step == 0) {
+        if (open.head_last == open.last)
+          open.head_last = n;
+        open.last = n;
+        continue;
+      }
+      if (row_.gap_open1 + row_.gap_extend1 * step <=
+          row_.gap_open2 + row_.gap_extend2 * step) {
+        open.last = open.tail_first = n;
+        open.spread =
+            std::max(open.spread, std::abs(diagonal(path_, n) -
+                                           diagonal(path_, open.first)));
+        continue;
+      }
+    }
+    for (; registers_.size() > 1; registers_.pop_back()) {
+      const Register& u = registers_[registers_.size() - 2];
+      const Register& t = registers_.back();
+      if (given_back(path_, t.first, t.last) ||
+          over_cap(path_, control_, u.last, n) ||
+          !disproved(path_, register_row_, t,
+                     run_loss(path_, register_row_, t.first, t.head_last),
+                     diagonal(path_, u.last), diagonal(path_, n),
+                     /*corner=*/false))
+        break;
+      for (std::size_t k = t.first; k <= t.last; ++k)
+        if (!skipped(path_, k))
+          path_.selected[k].flags |=
+              chaining::ANCHOR_IGNORE | chaining::ANCHOR_CROSSED;
+      if (!long_join(path_, n))
+        path_.selected[n].flags |=
+            chaining::ANCHOR_LONG_JOIN | chaining::ANCHOR_CROSSED_JOIN;
+    }
+    registers_.push_back({n, n, n, n, 0});
+    while (settled_ < registers_.size() &&
+           over_cap(path_, control_, registers_[settled_ - 1].last, n))
+      ++settled_;
+  }
+}
+
+// Cuts the next region, verifies it gap by gap and tests the corners before
+// it. Bases under a skipped anchor are verified too: that anchor may lie on
+// another diagonal.
+void GeometryPlanner::scan_region() {
+  GeometryRegion region;
+  for (; scan_ <= last_; ++scan_) {
+    drop_registers(scan_);
+    if (skipped(path_, scan_))
+      continue;
+    if (region.anchors == 0)
+      region.first = scan_;
+    else if (long_join(path_, scan_) ||
+             diagonal(path_, scan_) != diagonal(path_, region.last))
+      break;
+    region.last = scan_;
+    ++region.anchors;
+    // The mark of a layout before a split or a give-back.
+    path_.selected[scan_].flags &= ~chaining::ANCHOR_CROSSED;
+  }
+  if (region.anchors > 1) {
+    region.gap_begin = plan_.gaps.size();
+    region.loss =
+        run_loss(path_, row_, region.first, region.last, &plan_.gaps);
+    region.verified = region.loss.failing_gaps == 0;
+    if (!region.verified)
+      plan_.gaps.resize(region.gap_begin);
+    region.gap_count = plan_.gaps.size() - region.gap_begin;
+  }
+  regions_.push_back(region);
+
+  // drop_registers()'s scan over the verified regions, each tested between its
+  // neighbouring corners. The last region is the block's last corner, verified
+  // or not.
+  if (!region.verified && scan_ <= last_)
+    return;
+  for (; !kept_.empty() && kept_.back() >= next_; kept_.pop_back()) {
+    GeometryRegion& t = regions_[kept_.back()];
+    const std::size_t u =
+        kept_.size() > 1 ? regions_[kept_[kept_.size() - 2]].first : corner_;
+    if (!cross(u, t, regions_[kept_.back() + 1].first, region.first))
+      break;
+    t.verified = false;
+  }
+  kept_.push_back(regions_.size() - 1);
+}
+
+// Whether `run`, `next` the retained anchor after it, is no corner between the
+// corners `left` and `right`: flags it when so.
+bool GeometryPlanner::cross(std::size_t left, const GeometryRegion& run,
+                            std::size_t next, std::size_t right) {
+  if (diagonal(path_, run.first) == diagonal(path_, left) ||
+      over_cap(path_, control_, run.last, next) ||
+      given_back(path_, run.first, run.last) ||
+      !disproved(path_, row_, {run.first, run.last, run.last, run.first, 0},
+                 run.loss, diagonal(path_, left), diagonal(path_, right),
+                 /*corner=*/true))
+    return false;
+  for (std::size_t i = run.first; i <= run.last; ++i)
+    if (!skipped(path_, i))
+      path_.selected[i].flags |= chaining::ANCHOR_CROSSED;
+  return true;
 }
 
 // One fill step [center(left), center(right)): a seam or a piece.
@@ -413,7 +748,7 @@ GeometryStep GeometryPlanner::fill(GeometryStepKind kind, std::size_t left,
   step.query_end = hi.query;
   step.target_begin = lo.target;
   step.target_end = hi.target;
-  step.long_join = (next.flags & ::fa::cpu::chaining::ANCHOR_LONG_JOIN) != 0;
+  step.long_join = (next.flags & chaining::ANCHOR_LONG_JOIN) != 0;
   const int query_span = hi.query - lo.query;
   const int target_span = hi.target - lo.target;
   step.selected_band = step.long_join ? std::max(query_span, target_span)
@@ -424,100 +759,77 @@ GeometryStep GeometryPlanner::fill(GeometryStepKind kind, std::size_t left,
 
 // A stretch from corner `start` to corner `end`, cut as minimap2's loop
 // does: a piece ends at the stretch end, at a long join, or once both spans
-// since the previous corner reach min_ksw_len.
+// since the previous corner reach min_ksw_len, there unless the register test
+// takes the anchor's run out.
 void GeometryPlanner::emit_stretch(std::size_t start, std::size_t end,
                                    GeometryStretch stretch) {
   stretch.first_step = plan_.steps.size();
-  stretch.query_bases = adjusted_endpoint(path_, path_.selected[end]).query -
-                        adjusted_endpoint(path_, path_.selected[start]).query;
+  stretch.query_bases = path_.selected[end].q - path_.selected[start].q;
   const int index = static_cast<int>(plan_.stretches.size());
   std::size_t corner = start;
-  AdjustedEndpoint corner_center =
-      adjusted_endpoint(path_, path_.selected[start]);
+  std::size_t passed = start; // the last anchor of the last run taken out
   int crossed = 0;
   for (std::size_t i = start + 1; i <= end; ++i) {
-    if (skipped(i))
+    if (skipped(path_, i))
       continue;
-    const ::fa::cpu::chaining::Anchor& anchor = path_.selected[i];
-    const AdjustedEndpoint center = adjusted_endpoint(path_, anchor);
-    const bool long_join =
-        (anchor.flags & ::fa::cpu::chaining::ANCHOR_LONG_JOIN) != 0;
-    if (i == end || long_join ||
-        (center.query - corner_center.query >= control_.min_ksw_len &&
-         center.target - corner_center.target >= control_.min_ksw_len)) {
-      GeometryStep step = fill(GeometryStepKind::Piece, corner, i);
-      step.stretch = index;
-      step.piece = stretch.pieces++;
-      step.anchor_count = crossed;
-      plan_.steps.push_back(step);
-      corner = i;
-      corner_center = center;
-      crossed = 0;
+    bool cut = i == end || long_join(path_, i);
+    if (!cut && i > passed &&
+        path_.selected[i].q - path_.selected[corner].q >=
+            control_.min_ksw_len &&
+        path_.selected[i].r - path_.selected[corner].r >=
+            control_.min_ksw_len) {
+      passed = std::max(passed, cross_stride(corner, i, end));
+      cut = i > passed;
+    }
+    if (!cut) {
+      ++crossed;
       continue;
     }
-    ++crossed;
+    GeometryStep step = fill(GeometryStepKind::Piece, corner, i);
+    step.stretch = index;
+    step.piece = stretch.pieces++;
+    step.anchor_count = crossed;
+    plan_.steps.push_back(step);
+    corner = i;
+    crossed = 0;
   }
   plan_.stretches.push_back(stretch);
 }
 
+// The run a stride corner `i` opens, up to a long join or `end`, is tested
+// between the last corner and the anchor after it, when it is off the corner's
+// diagonal and near it. Returns the last anchor of a run taken out, else 0.
+std::size_t GeometryPlanner::cross_stride(std::size_t corner, std::size_t i,
+                                          std::size_t end) {
+  if (std::max(path_.selected[i].q - path_.selected[corner].q,
+               path_.selected[i].r - path_.selected[corner].r) >=
+      control_.max_gap / 2)
+    return 0;
+  GeometryRegion run{i, i};
+  std::size_t next = i + 1;
+  for (; next < end; ++next) {
+    if (skipped(path_, next))
+      continue;
+    if (long_join(path_, next) || diagonal(path_, next) != diagonal(path_, i))
+      break;
+    run.last = next;
+  }
+  if (diagonal(path_, i) == diagonal(path_, corner))
+    return 0;
+  run.loss = run_loss(path_, row_, i, run.last);
+  return cross(corner, run, next, next) ? run.last : 0;
+}
+
+// Lays out the next region, once a kept corner starts look_ahead past it.
 bool GeometryPlanner::advance() {
-  using ::fa::cpu::chaining::Anchor;
-  if (done_)
+  while (scan_ <= last_ &&
+         (kept_.empty() || path_.selected[regions_[kept_.back()].first].q -
+                                   path_.selected[regions_[next_].last].q <
+                               control_.look_ahead))
+    scan_region();
+  if (next_ == regions_.size())
     return false;
-
-  // 1. The open region grows over the retained anchors on its diagonal; one
-  // off it, or a long join, opens the next region.
-  GeometryRegion region = open_;
-  bool more = false;
-  for (; next_ <= last_; ++next_) {
-    if (skipped(next_))
-      continue;
-    const Anchor& anchor = path_.selected[next_];
-    const bool long_join =
-        (anchor.flags & ::fa::cpu::chaining::ANCHOR_LONG_JOIN) != 0;
-    if (!long_join && anchor_diagonal(anchor) ==
-                          anchor_diagonal(path_.selected[region.last])) {
-      region.last = next_;
-      ++region.anchors;
-      continue;
-    }
-    open_ = {next_, next_, 1, false, 0};
-    ++next_;
-    more = true;
-    break;
-  }
-
-  // 2. Verification, gap by gap. Offsets are relative to the region's first
-  // center, where its Verified step begins; a failed region keeps no gaps.
-  // Bases under a skipped anchor are tested too: that anchor may lie on
-  // another diagonal.
-  const std::size_t gap_begin = plan_.gaps.size();
-  if (region.anchors >= 2) {
-    const int origin =
-        adjusted_endpoint(path_, path_.selected[region.first]).query;
-    std::size_t p = region.first;
-    for (std::size_t n = region.first + 1; n <= region.last; ++n) {
-      if (skipped(n))
-        continue;
-      const Anchor& left = path_.selected[p];
-      const Anchor& right = path_.selected[n];
-      p = n;
-      const int length = right.q - left.q_end();
-      if (length <= 0)
-        continue;
-      plan_.gaps.push_back({left.q_end() - origin, right.q - origin});
-      if (!certified_gap(certificate_.query + left.q_end(),
-                         certificate_.target.ptr(left.r_end()), length,
-                         certificate_))
-        ++region.failing_gaps;
-    }
-    region.verified = region.failing_gaps == 0;
-    if (!region.verified)
-      plan_.gaps.resize(gap_begin);
-  }
-  const std::size_t gap_count = plan_.gaps.size() - gap_begin;
-
-  // 3. The layout.
+  const GeometryRegion& region = regions_[next_++];
   if (!region.verified) {
     previous_verified_ = false;
     if (region.anchors < 2) {
@@ -526,9 +838,8 @@ bool GeometryPlanner::advance() {
       ++pending_.failed_regions;
       pending_.failed_anchors += region.anchors;
       pending_.failed_bases +=
-          adjusted_endpoint(path_, path_.selected[region.last]).query -
-          adjusted_endpoint(path_, path_.selected[region.first]).query;
-      pending_.failing_gaps += region.failing_gaps;
+          path_.selected[region.last].q - path_.selected[region.first].q;
+      pending_.failing_gaps += region.loss.failing_gaps;
     }
   } else {
     if (region.first != corner_) {
@@ -552,18 +863,15 @@ bool GeometryPlanner::advance() {
     step.target_begin = lo.target;
     step.target_end = hi.target;
     step.selected_band = control_.normal_long_band;
-    step.gap_begin = gap_begin;
-    step.gap_count = gap_count;
+    step.gap_begin = region.gap_begin;
+    step.gap_count = region.gap_count;
     step.anchor_count = region.anchors;
     plan_.steps.push_back(step);
     corner_ = region.last;
     previous_verified_ = true;
   }
-  if (!more) {
-    if (corner_ != last_)
-      emit_stretch(corner_, last_, pending_);
-    done_ = true;
-  }
+  if (next_ == regions_.size() && corner_ != last_)
+    emit_stretch(corner_, last_, pending_);
   return true;
 }
 
