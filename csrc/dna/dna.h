@@ -1276,7 +1276,7 @@ struct NormalizationControl {
 
 // Pre-DP normalization as minimap2's mm_fix_bad_ends and
 // mm_filter_bad_seeds_alt, in place: the trimmed range is written to `path`
-// and the anchors between long gaps are flagged
+// and the anchors between long gaps of one direction are flagged
 // ANCHOR_IGNORE / ANCHOR_LONG_JOIN in its window. minimap2's
 // mm_filter_bad_seeds, for gaps that cancel, does not run: drop_registers()
 // asks ksw2 instead. End trimming is enabled per side. `path` must pass

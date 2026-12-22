@@ -119,7 +119,8 @@ void filter_bad_seeds_alt(OrderedAnchorPath& path, int minimum_gap,
     const std::size_t i = gaps[k];
     const auto& anchor = path.selected[begin + i];
     const auto& previous = path.selected[begin + i - 1];
-    int gap1 = std::abs((anchor.q - previous.q) - (anchor.r - previous.r));
+    const int jump = (anchor.q - previous.q) - (anchor.r - previous.r);
+    int gap1 = std::abs(jump);
     int target_end1 = anchor.r;
     int query_end1 = anchor.q;
     std::size_t l = k + 1;
@@ -130,8 +131,11 @@ void filter_bad_seeds_alt(OrderedAnchorPath& path, int minimum_gap,
           next.r - target_end1 > maximum_extension)
         break;
       const auto& next_previous = path.selected[begin + j - 1];
-      const int gap2 =
-          std::abs((next.q - next_previous.q) - (next.r - next_previous.r));
+      const int next_jump =
+          (next.q - next_previous.q) - (next.r - next_previous.r);
+      if ((next_jump > 0) != (jump > 0))
+        break;
+      const int gap2 = std::abs(next_jump);
       const int target_start2 = next_previous.r + next_previous.span;
       const int query_start2 = next_previous.q + next_previous.span;
       const int matching_span =
