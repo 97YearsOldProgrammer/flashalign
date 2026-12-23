@@ -456,9 +456,8 @@ static void set_splice_fields(
     // RNA MAPQ parameters (rna/hit.cpp). ONT cDNA alignments often
     // cover less of the read, so `splice` uses a lower coverage threshold.
     mapping.rna_mapq_qcov_tau = hq ? 0.70 : 0.55;
-    // Rivals that mask_level drops (span-disjoint loci the vote found) still
-    // count toward ambiguity, discounted because a non-overlapping rival is
-    // weaker evidence.
+    // Map-only, a second locus the vote found counts toward ambiguity whether or
+    // not it was chained, discounted because nothing tested it.
     mapping.rna_mapq_disjoint_vote_damp = 0.90;
 }
 

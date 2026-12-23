@@ -386,8 +386,8 @@ struct RnaLongOptions {
   // Coverage threshold, in (0,1]: the penalty's coverage term is
   // clip((sel_qcov/read_len) / tau, 0, 1).
   double rna_mapq_qcov_tau = 0.7;
-  // In [0,1]: a rival that fails the mask_level test adds
-  // min(1, damp * rs_i/rs1) to the ambiguity term; 0 disables this.
+  // Map-only, in [0,1]: the second locus's vote enters the ambiguity term as
+  // min(1, damp * rs2/rs1); 0 disables this.
   double rna_mapq_disjoint_vote_damp = 0.0;
 };
 

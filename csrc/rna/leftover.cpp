@@ -416,7 +416,7 @@ void run_leftover(const ReadFacts& facts, ReadState& rs, Lifecycle& lc,
       left_out.resize(hypotheses.size(), 0);
       for (std::size_t i = first_leftover; i < hypotheses.size(); ++i)
         left_out[i] = hypotheses[i].shadow ? 1 : 0;
-      decide_pieces(facts, lc, parent_regions(lc, regions, &left_out), pieces_chain);
+      decide_pieces(facts, lc, parent_regions(regions, &left_out), pieces_chain);
     }
   }
 }

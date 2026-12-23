@@ -960,9 +960,16 @@ inline constexpr int kRnaChainMapqMinChainScore = 20;
 // Default tau of the query-coverage brake: pen is discounted linearly below an
 // anchor-union coverage of tau * read_len. Presets set RnaChainMapqEvidence::qcov_tau.
 inline constexpr double kRnaChainMapqQcovTau = 0.7;
-// Scale on minimap2's 6.02 in the near-tie cap; the cap's shape, operands and order
-// stay minimap2's.
-inline constexpr double kRnaChainMapqBwaCapScale = 0.6;
+// With a CIGAR. One own base is worth -10 log10(divergence) Phred, within these bounds.
+inline constexpr double kRnaOwnBaseMinPhred = 3.0;
+inline constexpr double kRnaOwnBaseMaxPhred = 20.0;
+// An intron only one of the two places has.
+inline constexpr double kRnaOwnIntronPhred = 7.0;
+// A place never aligned: Phred over the whole of the score it falls short by.
+inline constexpr double kRnaOwnSharePhred = 150.0;
+// The share its introns cost a chain never aligned, given back against an intronless
+// record.
+inline constexpr double kRnaOwnIntronShare = 0.3;
 
 // One catalogue rival of the committed hypothesis. A chained rival carries its fine-chain
 // measurement; an unchained one only its vote and screening span (censored evidence is
@@ -984,25 +991,25 @@ struct RnaChainMapqRival {
   // post-repair locus's `reverse` (a repaired rival's locus is already flipped, so do not
   // XOR again). Not read by rna_chain_mapq.
   bool reverse = false;
-  // This rival's realized DP score is evidence.dp2; lets n_sub keep minimap2's per-rival
-  // OR.
-  bool owns_dp2 = false;
-  // Realized with a positive DP maximum, so rho already bounds this rival and it stays
-  // out of the undamped x_floor. Several rivals may be realized while one owns dp2; the
-  // formula reads `realized_dp || owns_dp2`.
+  // Realized as a competitor with a positive DP maximum: weighed by its alignment or not
+  // at all, never by its chain's share.
   bool realized_dp = false;
   // This rival's fine chain is the committed chain's own placement seen from a
   // neighbouring catalogue window (same contig and strand, overlapping or continuing
   // reference spans; rna_same_place). The opposite-lane postings of the winner's envelope
   // can form a small window of their own whose harvest re-chains the committed anchors;
-  // priced as a rival that is an exact realized tie and a false Q0. A shadow stays in the
-  // lifecycle but never supplies dp2 and is inadmissible to the formula (x, x_floor, f2,
-  // n_sub, tie). Set in map.cpp, hit.cpp and leftover.cpp against the committed and the
-  // elected chain.
+  // priced as a rival that is an exact tie and a false Q0. A shadow stays in the lifecycle
+  // but is inadmissible to the formula. Set in map.cpp, hit.cpp and leftover.cpp against
+  // the committed and the elected chain.
   bool shadow = false;
   // Under RnaChainMapqEvidence::parent_rule: a region of this rival was a child of the
   // priced region (rna.h).
   bool parented = false;
+  // Aligned on the record's bases: own_bases is the differences its alignment has less the
+  // record's over the read bases both cover, spliced whether it has an intron.
+  bool aligned = false;
+  int own_bases = 0;
+  bool spliced = false;
 };
 
 struct RnaChainMapqEvidence {
@@ -1015,8 +1022,8 @@ struct RnaChainMapqEvidence {
   int winner_q_end = -1;
   // The committed locus's coarse rank_score (rs1), the vote denominator.
   std::int64_t rank1_score = 0;
-  // rs2: the largest rank_score over catalogue loci other than the committed one (on an
-  // adopted read, the demoted incumbent's). Taken from the catalogue rather than
+  // Map-only, rs2: the largest rank_score over catalogue loci other than the committed one
+  // (on an adopted read, the demoted incumbent's). Taken from the catalogue rather than
   // `rivals` so the floor v counts a locus that was never chained. 0 when the catalogue
   // held no other locus.
   std::int64_t rank2_score = 0;
@@ -1031,74 +1038,63 @@ struct RnaChainMapqEvidence {
   // query span.
   int qcov_bases = 0;
   std::vector<RnaChainMapqRival> rivals;
-  // Realized DP maxima with CIGAR output; 0 for map-only.
+  // The record's realized DP maximum with CIGAR output; 0 for map-only, which selects the
+  // map-only price.
   double dp1 = 0.0;
-  double dp2 = 0.0;
-  // matches/block_len of the realized primary; 1.0 for map-only output, which makes the
-  // identity factor inert.
+  // With a CIGAR: matches/block_len of the record.
   double identity = 1.0;
   int match_sc = 1; // minimap2 opt->a (cigar_dp_match; 1 in both presets)
-  // minimap2 opt->a * 2 + opt->b: 4 (splice) / 6 (splice:hq). The threshold
-  // under which the realized rival still counts toward n_sub.
-  int sub_diff = 0;
-  // With CIGAR output, which chains every catalogue rival, an unchained (vote-only)
-  // rival contributes x strength 0 instead of its vote ratio. False for map-only
-  // output, which chains no rival. x is deliberately not clamped at 1: x > 1 from a
-  // demoted incumbent brakes an adopted read.
-  bool unchained_zero = false;
+  // With a CIGAR: whether the record's alignment has an intron, and its differences per
+  // aligned base, a gap counting once.
+  bool spliced = false;
+  double divergence = 0.0;
+  // With a CIGAR: the vote of a full catalogue's last entry, standing for the entries cut
+  // behind it; 0 when the catalogue is not full.
+  std::int64_t cut_score = 0;
   // The preset calibration values travel with the evidence so the formula stays a pure
   // function of this struct; map.cpp and hit.cpp fill them from ResolvedOptions.
   //
   // Coverage brake threshold, in (0, 1]: pen's third limb is
   // clip((qcov/read_len)/qcov_tau, 0, 1).
   double qcov_tau = kRnaChainMapqQcovTau;
-  // Coefficient of the damped disjoint-vote floor v, in [0, 1]; 0 disables it with no
-  // float operation.
+  // Map-only: coefficient of the damped disjoint-vote floor v, in [0, 1]; 0 disables it
+  // with no float operation.
   double disjoint_vote_damp = 0.0;
   // minimap2's parent rule in place of the span test: a chained rival is admissible
-  // only when `parented`, and n_sub is parent_n_sub, the priced region's own count.
+  // only when `parented`.
   bool parent_rule = false;
-  int parent_n_sub = 0;
 };
 
 // The formula's verdict on one rival, for the caller.
 struct RnaChainMapqRivalVerdict {
   // minimap2's mask_level test on the query spans.
   bool admissible = false;
-  // Chained exact tie (f_i == f1 && cnt_i == cnt): undecidable, x = 1.
+  // Chained exact tie (f_i == f1 && cnt_i == cnt): undecidable, strength 1.
   bool tie = false;
-  // The rival's contribution to x (0 when it contributes nothing).
+  // The rival's vote and chain against the record's (0 when inadmissible).
   double strength = 0.0;
-  // The rival counted toward n_sub. The standalone verdict applies only the
-  // anchor rule; rna_chain_mapq adds minimap2's DP rule for the dp2 owner.
-  bool counted = false;
 };
 
-// Every intermediate the formula forms. Filled only when the caller passes a
-// non-null pointer.
+// Every intermediate the formula forms; f2 is the s2:i tag. Filled only when the caller
+// passes a non-null pointer; a term the price did not form is -1.
 struct RnaChainMapqBreakdown {
-  int rivals_total = 0;
   int rivals_admissible = 0;
   int rivals_tie = 0;
-  int f2 = 0; // best rival or sibling chain score
-  int n_sub = 0;
+  int f2 = 0;              // best rival or sibling chain score
   double vote_ratio = 0.0; // largest rs_i / rs1 over the admissible rivals
-  double x_used = 0.0;     // base x, before branch C's damping
   double pen = 0.0;        // after every discount, as consumed
   double qcov_brake = 1.0; // the brake term alone, before the min
   double identity = 1.0;   // as consumed (1.0 for map-only)
-  bool dp_branch = false;  // the emitted q read ln(dp1) instead of ln(f1)
-  // `branch_c`: the emitted q used (1 - x_c^2). rho = dp2/dp1, x_floor the undamped
-  // floor over the unrealized rivals (sibling included), x_c = max(rho * x_used,
-  // x_floor). Off branch C: rho = 0, x_floor = the sibling share, x_c = x_used.
-  bool branch_c = false;
-  double rho = 0.0;
-  double x_floor = 0.0;
-  double x_c = 0.0;
-  // minimap2's BWA-MEM-like near-tie cap, or -1 when not evaluated (no realized dp1/dp2
-  // pair); `bwa_cap_bound` says whether it lowered q.
-  int bwa_cap = -1;
-  bool bwa_cap_bound = false;
+  bool dp_branch = false;  // the price read dp1 instead of f1
+  // Map-only.
+  int n_sub = -1;
+  double x_used = -1.0;
+  // With a CIGAR: the shares of the window's second chain, of the catalogue's last entry
+  // and of the best rival chain never aligned, and the summed odds of the other places.
+  double sibling_share = -1.0;
+  double cut_share = -1.0;
+  double unaligned_share = -1.0;
+  double other_odds = -1.0;
 };
 
 // minimap2's mask_level test (uncov_len = 0) on the raw oriented spans: a rival competes
@@ -1352,9 +1348,8 @@ struct ResolvedOptions {
   // Rival realization lifecycle options; the lifecycle is the requested-CIGAR path's
   // only arbitration.
   RnaRivalLifecycleConfig rival_lifecycle;
-  // The MAPQ formula's two preset calibration constants (rna.h), copied onto
-  // every RnaChainMapqEvidence by map.cpp and hit.cpp. The defaults reproduce the formula when
-  // nothing was composed.
+  // The MAPQ formula's two preset calibration constants (rna.h), copied onto the
+  // RnaChainMapqEvidence by map.cpp and hit.cpp; the vote damp is map-only's.
   double mapq_qcov_tau = kRnaChainMapqQcovTau;
   double mapq_disjoint_vote_damp = 0.0;
   // Gates the placement-only return versus splice realization in map.cpp.
@@ -2099,20 +2094,20 @@ void attach_runner_up_family(RnaSpliceRealizationResult& runner_up,
 //      own chain-quality floor.
 //   3. Realize the admitted competitors, bounded, and the chain-stage co-primaries.
 //   4. Elect the primary on the realized DP maximum (mm_hit_sort on dp_max).
-//   5. Feed the demoted maxima to the MAPQ as dp2 / n_sub evidence.
+//   5. Feed the other alignments to the MAPQ (chain_mapq).
 // This header is the pure policy; the backend owns storage, harvests, realizations and
 // the adoption.
 //
 // The election fails closed: a competitor takes the primary slot only when its own and
 // the incumbent's realized DP maxima are both present and positive and its own is
-// strictly greater. Exact ties (queue keys, both elections, the dp2 owner, and in the
-// backend the recalibration leader and runner-up order) go to the lower catalogue index,
-// the incumbent's (0) first. The catalogue is ordered by vote, then by minimap2's
-// read-seeded hash, so loci tied on votes too are decided by the hash.
+// strictly greater. Exact ties (queue keys, both elections, and in the backend the
+// recalibration leader and runner-up order) go to the lower catalogue index, the
+// incumbent's (0) first. The catalogue is ordered by vote, then by minimap2's read-seeded
+// hash, so loci tied on votes too are decided by the hash.
 //
-// A co-primary never takes part in the election and never supplies dp2 or n_sub. A
-// realized one may print as a supplementary piece with its own chain MAPQ; that writes
-// nothing back onto the hypotheses.
+// A co-primary never takes part in the election, and the primary's MAPQ does not weigh its
+// alignment. A realized one may print as a supplementary piece with its own chain MAPQ;
+// that writes nothing back onto the hypotheses.
 
 namespace fa {
 namespace cpu {
@@ -2132,9 +2127,9 @@ enum class RnaRivalClass : std::uint8_t {
   // this, and it is always element 0 of the hypothesis vector.
   Incumbent = 0,
   // Competes for the same query bases (mask_level overlap, or censored geometry): it may
-  // win the primary slot, and if it loses it is what dp2 / n_sub measure.
+  // win the primary slot, and if it loses the MAPQ weighs its alignment.
   Competitor = 1,
-  // Explains a different part of the read: never elected, never dp2 or n_sub.
+  // Explains a different part of the read: never elected.
   CoPrimary = 2,
 };
 
@@ -2169,11 +2164,9 @@ struct RnaRealizedHypothesis {
   bool admitted = false;
   bool realized = false;
   // This chain is the committed placement re-found from a neighbouring catalogue window
-  // (RnaChainMapqRival::shadow). It stays in the lifecycle but never supplies dp2 and is
-  // inadmissible to the MAPQ.
+  // (RnaChainMapqRival::shadow). It stays in the lifecycle but is inadmissible to the MAPQ.
   bool shadow = false;
   // The election price: segment 0's realized DP maximum, minimap2's dp_max currency.
-  // The election and the dp2 selection read only this field.
   std::optional<int> dp_maximum;
   // Segment 0 alone, and the realized segments' forward-frame query hull
   // [aq_begin, aq_end), -1/-1 when unmeasured (rna.h).
@@ -2296,13 +2289,6 @@ std::size_t rna_elect_primary_hypothesis(
 std::size_t rna_elect_primary_rank_recal(
     const std::vector<RnaRealizedHypothesis>& hypotheses) noexcept;
 
-// Step 5: the hypothesis supplying the MAPQ's dp2: the largest realized DP maximum among
-// the non-elected competitors (the demoted incumbent included), ties to the lower
-// catalogue index. Co-primaries and shadows are excluded.
-std::optional<std::size_t>
-rna_select_dp2_owner(const std::vector<RnaRealizedHypothesis>& hypotheses,
-                     std::size_t elected) noexcept;
-
 } // namespace rna
 } // namespace lr
 } // namespace cpu
@@ -2326,22 +2312,15 @@ struct RnaParentHit {
   int qs = 0;
   int qe = 0;
   int score = 0; // the region's own chain score
-  int cnt = 0;
-  int rid = -1;
-  std::int64_t rs = 0;
-  std::int64_t re = 0;
-  // minimap2's r->p != 0: the region is aligned and dp_max / dp_max2 are set.
+  // minimap2's r->p != 0: the region is aligned and dp_max is set.
   bool has_dp = false;
   int dp_max = 0;
-  int dp_max2 = 0;
   // mm_update_dp_max's input for an aligned region; accounting_ok false when it could
   // not be formed.
   RnaRankRecalAccounting accounting;
   bool accounting_ok = false;
-  // minimap2's bookkeeping, written by rna_parent_set.
+  // Written by rna_parent_set.
   int parent = kRnaParentUnset;
-  int subsc = 0;
-  int n_sub = 0;
   // The caller's keys: which hypothesis the region belongs to, its catalogue index (the
   // declared tie-break) and its segment within the hypothesis.
   int owner = -1;
@@ -2350,9 +2329,8 @@ struct RnaParentHit {
 };
 
 // mm_set_parent with hard_mask_level 0 and no mask_len bound, without the alt-contig
-// terms. Sets parent, subsc, n_sub and, on aligned pairs, dp_max2; r[0]'s n_sub is never
-// reset (minimap2 hit.c:182).
-void rna_parent_set(std::vector<RnaParentHit>& hits, float mask_level, int sub_diff);
+// terms and without subsc, dp_max2 and n_sub, which the MAPQ here does not read.
+void rna_parent_set(std::vector<RnaParentHit>& hits, float mask_level);
 
 // mm_update_dp_max with rank_min_len: reprices every aligned region's dp_max by
 // mm_recal_max_dp when the read is at least min_len long, there are two aligned regions,
@@ -2513,9 +2491,9 @@ struct AttemptState {
     mirror_siblings = rna::SiblingChainStats{};
   }
 };
-// A catalogue rival's chain evidence for the MAPQ formula. A rival that could not be
-// chained still competes through its vote ratio (censored evidence is not zero
-// evidence) and never counts toward n_sub.
+// A catalogue rival's chain evidence for the MAPQ formula. On the map-only lane a rival
+// that could not be chained still competes through its vote ratio (censored evidence is
+// not zero evidence) and never counts toward n_sub.
 struct ProductionRival {
   rna::RnaChainMapqRival rival;
   const char* refusal = "none";
@@ -2534,13 +2512,11 @@ struct ProductionRival {
   bool repaired = false;
 };
 
-// The supplementary pieces: an after-DP primary outside the elected family, its count
-// of children and dp_max2 without its shadows, the hypotheses owning its children at
-// either stage, and the first child at dp_max2.
+// The supplementary pieces: an after-DP primary outside the elected family and the
+// hypotheses owning its children at either stage, less its shadows.
 struct PieceRegion {
   rna::RnaParentHit region;
   std::vector<std::size_t> children;
-  std::optional<std::size_t> dp2_owner;
   // Its hypothesis and every hypothesis at its place, kept off the runner-ups.
   std::vector<std::size_t> place;
 };
@@ -2565,13 +2541,11 @@ struct Lifecycle {
   rna::RnaSpliceRealizationResult demoted_incumbent;
   std::vector<char> locus_on_wire;
   std::size_t lifecycle_elected = 0;
-  std::optional<std::size_t> lifecycle_dp2_owner;
   // Whether the rank recalibration repriced this read; selects the election rule.
   bool rank_recal_fired = false;
   // The parent rule's chain-stage hits (owner = hypothesis index), in the queue's order.
   std::vector<rna::RnaParentHit> parent_chain_hits;
   std::vector<PieceRegion> pieces;
-  int parent_sub_diff = 0;
   // The after-election parent rule's input, kept for the leftover's rerun: its regions
   // in order (the elected family's first), the hypotheses it leaves out, and the chain
   // stage's regions.
@@ -2635,8 +2609,7 @@ void price_hypothesis(RnaRealizedHypothesis& h,
 
 // mm_set_parent over hits in their stage's order, less the hits whose owner `left_out`
 // marks.
-std::vector<RnaParentHit> parent_regions(const Lifecycle& lc,
-                                         const std::vector<RnaParentHit>& ordered,
+std::vector<RnaParentHit> parent_regions(const std::vector<RnaParentHit>& ordered,
                                          const std::vector<char>* left_out);
 
 // A chained hypothesis's place for the shadow rule; false without a chain.
@@ -2682,7 +2655,7 @@ std::vector<std::size_t> queue_realizations(const ReadFacts& facts, ReadState& r
 void rank_recalibrate(const ReadFacts& facts, Lifecycle& lc,
                       const RnaSpliceRealizationResult& realized);
 
-// (5) up to the adoption: the election, the shadow rule, the dp2 owner, the pieces.
+// (5) up to the adoption: the election, the shadow rule, the pieces.
 void elect_and_decide_pieces(const ReadFacts& facts, Lifecycle& lc,
                              const RnaSpliceRealizationResult& realized);
 
@@ -2693,11 +2666,10 @@ void elect_and_decide_pieces(const ReadFacts& facts, Lifecycle& lc,
 namespace fa::cpu::lr::rna {
 
 // The committed record's chain MAPQ evidence in the committed frame: its chain, vote,
-// coverage, identity and realized DP maxima, and every other hypothesis as a rival.
+// coverage and alignment, and every other hypothesis as a rival.
 void committed_chain_evidence(const ReadFacts& facts, const ReadState& rs,
                               const Lifecycle& lc, const Committed& cf,
                               const std::optional<int>& committed_dp_max,
-                              const std::optional<int>& rival_dp_max,
                               const RnaSpliceRealizationResult& realized,
                               RnaChainMapqEvidence& chain_evidence);
 
@@ -2725,7 +2697,6 @@ namespace fa::cpu::lr::rna {
 // places the pieces print go on the wire.
 void price_pieces(const ReadFacts& facts, Lifecycle& lc,
                   const RnaSpliceRealizationResult& realized,
-                  const RnaChainMapqEvidence& chain_evidence,
                   std::vector<RnaSpliceRealizationResult>& chimeric_results,
                   std::vector<RnaChimericFamily>& chimeric_families);
 

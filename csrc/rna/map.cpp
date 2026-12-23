@@ -732,7 +732,7 @@ chain_one_rival(const ReadFacts& facts, ReadState& rs,
 }
 
 static void chain_production_rivals(
-    const ReadFacts& facts, ReadState& rs, rna::RnaChainMapqEvidence& evidence,
+    const ReadFacts& facts, ReadState& rs,
     std::vector<ProductionRival>& rivals_out, std::size_t committed_index,
     const rna::RnaSegmentGeometry* committed_geometry = nullptr) {
   auto& loci = rs.loci;
@@ -741,10 +741,8 @@ static void chain_production_rivals(
   for (std::size_t i = 0; i < scanned; ++i) {
     if (i == committed_index)
       continue;
-    ProductionRival entry =
-        chain_one_rival(facts, rs, loci[i], static_cast<int>(i), committed_geometry);
-    evidence.rivals.push_back(entry.rival);
-    rivals_out.push_back(std::move(entry));
+    rivals_out.push_back(chain_one_rival(facts, rs, loci[i], static_cast<int>(i),
+                                         committed_geometry));
   }
 }
 
@@ -944,7 +942,7 @@ static AttemptOutcome emit_plain_lane(const ReadFacts& facts, ReadState& rs,
   if (!path_coverage_ok) {
     return AttemptOutcome::kRefused;
   }
-  // Chain-formula MAPQ, branch A (no realized DP).
+  // Chain-formula MAPQ, the map-only price.
   rna::RnaChainMapqEvidence chain_evidence;
   chain_evidence.f1 = anchor_path.anchor_path_score;
   chain_evidence.cnt =
@@ -965,8 +963,10 @@ static AttemptOutcome emit_plain_lane(const ReadFacts& facts, ReadState& rs,
   chain_evidence.qcov_tau = rctx.opts.mapq_qcov_tau;
   chain_evidence.disjoint_vote_damp = rctx.opts.mapq_disjoint_vote_damp;
   std::vector<ProductionRival> production_rivals;
-  chain_production_rivals(facts, rs, chain_evidence, production_rivals,
-                          /*committed_index=*/0, committed_geometry_ptr);
+  chain_production_rivals(facts, rs, production_rivals, /*committed_index=*/0,
+                          committed_geometry_ptr);
+  for (const ProductionRival& entry : production_rivals)
+    chain_evidence.rivals.push_back(entry.rival);
   const rna::placement::CoarseLocus* committed_locus = selected_locus;
   const rna::ExactAnchorPathSummary* committed_summary =
       &selected_path_summary;
@@ -1064,14 +1064,6 @@ static void run_lifecycle(const ReadFacts& facts, ReadState& rs,
                           const rna::RnaRivalLifecycleConfig& lifecycle_cfg,
                           const rna::RnaSpliceRealizationRequest& request,
                           rna::RnaSpliceRealizationResult& realized) {
-  const auto& rank1_siblings = as.rank1_siblings;
-  const auto& selected_path_summary = as.selected_path_summary;
-  const auto& selected_locus = as.selected_locus;
-  auto& catalogue_rank2_score = rs.catalogue_rank2_score;
-  const auto& read_len = facts.read_len;
-  const auto& selected_reverse = as.selected_reverse;
-  const auto& selected_query_covered_bases = as.selected_query_covered_bases;
-  const auto& rctx = facts.rctx;
   auto& production_rivals = lc.production_rivals;
   const auto& committed_geometry_ptr = as.committed_geometry_ptr;
   auto& hypotheses = lc.hypotheses;
@@ -1087,25 +1079,8 @@ static void run_lifecycle(const ReadFacts& facts, ReadState& rs,
   auto& commit_qcov = cf.commit_qcov;
   auto& committed_siblings = cf.committed_siblings;
   // (1) The rival chains, taken once in the rank-1 frame; the MAPQ below reuses them.
-  rna::RnaChainMapqEvidence lifecycle_frame;
-  lifecycle_frame.f1 = anchor_path.anchor_path_score;
-  lifecycle_frame.cnt =
-      static_cast<int>(anchor_path.anchor_path_anchor_count);
-  lifecycle_frame.sib_f2 = rank1_siblings.sib_score;
-  lifecycle_frame.winner_q_begin = selected_path_summary.first_query_begin;
-  lifecycle_frame.winner_q_end = selected_path_summary.last_query_end;
-  lifecycle_frame.rank1_score = selected_locus->rank_score;
-  // Rank 1 is still the committed frame; the election below may repoint it.
-  lifecycle_frame.rank2_score = catalogue_rank2_score;
-  lifecycle_frame.read_len = read_len;
-  lifecycle_frame.winner_reverse = selected_reverse;
-  lifecycle_frame.selected_query_covered_bases = selected_query_covered_bases;
-  // Kept equal to the MAPQ evidence, though chaining and classification do not read
-  // it.
-  lifecycle_frame.qcov_tau = rctx.opts.mapq_qcov_tau;
-  lifecycle_frame.disjoint_vote_damp = rctx.opts.mapq_disjoint_vote_damp;
-  chain_production_rivals(facts, rs, lifecycle_frame, production_rivals,
-                          /*committed_index=*/0, committed_geometry_ptr);
+  chain_production_rivals(facts, rs, production_rivals, /*committed_index=*/0,
+                          committed_geometry_ptr);
 
   build_hypotheses(facts, rs, as, lc, anchor_path, lifecycle_cfg, realized);
 
@@ -1333,17 +1308,13 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
   // Per hypothesis: whether a printed piece already put that locus on the wire.
   auto& locus_on_wire = lc.locus_on_wire;
   auto& lifecycle_elected = lc.lifecycle_elected;
-  auto& lifecycle_dp2_owner = lc.lifecycle_dp2_owner;
   auto& pieces = lc.pieces;
-  // minimap2's sub_diff (2a + b) for the parent rule.
-  lc.parent_sub_diff = 2 * rctx.opts.splice_controller.match +
-                       rctx.opts.splice_controller.mismatch;
 
   // The rival realization lifecycle, in minimap2's order: chain the rivals, classify
   // each against the incumbent by forward-frame query geometry, admit by the retention
   // band (competitors) or the co-primary floor, realize a bounded number of competitors
   // and the chain-stage co-primaries, elect the primary on the realized DP maximum, and
-  // hand the demoted maxima to the MAPQ as dp2.
+  // hand the other alignments to the MAPQ.
   if (path_coverage_ok) {
     run_lifecycle(facts, rs, as, lc, cf, anchor_path, lifecycle_cfg, request, realized);
   }
@@ -1351,24 +1322,15 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
   // without query coverage.
   const bool lifecycle_ran = !hypotheses.empty();
 
-  // The committed frame's realized DP maxima: dp1 the elected hypothesis's, dp2 the
-  // lifecycle's dp2 owner's. Without the lifecycle only the incumbent's maximum exists.
-  std::optional<int> committed_dp_max;
-  std::optional<int> rival_dp_max;
-  if (lifecycle_ran) {
-    committed_dp_max = hypotheses[lifecycle_elected].dp_maximum;
-    if (lifecycle_dp2_owner.has_value()) {
-      const rna::RnaRealizedHypothesis& owner =
-          hypotheses[*lifecycle_dp2_owner];
-      rival_dp_max = owner.dp_maximum;
-    }
-  } else {
-    committed_dp_max = rank1_realized_dp;
-  }
+  // The committed frame's realized DP maximum: the elected hypothesis's, or without the
+  // lifecycle the incumbent's.
+  const std::optional<int> committed_dp_max =
+      lifecycle_ran ? hypotheses[lifecycle_elected].dp_maximum
+                    : rank1_realized_dp;
 
 
   // The chain MAPQ in the committed frame. On adoption the adopted window owns f1,
-  // sib_f2, rs1 and dp1, and the demoted incumbent becomes a chained rival owning dp2.
+  // sib_f2, rs1 and dp1, and the demoted incumbent becomes a rival.
   int cigar_chain_mapq = 0;
   const int* chain_mapq_ptr = nullptr;
   // The pieces' store, outside the coverage guard because `chimeric_families` borrows
@@ -1382,8 +1344,8 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
   // commit, which overwrites `out`.
   rna::RnaChainMapqBreakdown primary_breakdown;
   if (commit_coverage_ok) {
-    committed_chain_evidence(facts, rs, lc, cf, committed_dp_max, rival_dp_max,
-                             realized, chain_evidence);
+    committed_chain_evidence(facts, rs, lc, cf, committed_dp_max, realized,
+                             chain_evidence);
     cigar_chain_mapq = rna::rna_chain_mapq(chain_evidence, &primary_breakdown);
     chain_mapq_ptr = &cigar_chain_mapq;
 
@@ -1400,12 +1362,10 @@ RnaBackend::map_read(const Context& rctx, const LongReadSeedContext& seed_ctx,
 
     locus_on_wire.assign(hypotheses.size(), 0);
     // The pieces, each one flat supplementary record: its region's segment, priced by
-    // the chain MAPQ on its own region (dp_max, dp_max2, n_sub, identity),
-    // its hypothesis's chain and vote, its children as its rivals and its region's
-    // query span as the coverage brake's denominator.
+    // the chain MAPQ on that alignment, its hypothesis's chain and vote, its children as
+    // its rivals and its region's query span as the coverage brake's denominator.
     if (lifecycle_ran && !pieces.empty()) {
-      price_pieces(facts, lc, realized, chain_evidence, chimeric_results,
-                   chimeric_families);
+      price_pieces(facts, lc, realized, chimeric_results, chimeric_families);
     }
   }
 

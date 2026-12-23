@@ -1,4 +1,4 @@
-// Rivals, minimap2's parent rule and the RNA MAPQ: the rival lifecycle, mm_set_parent over the chain-stage hits, mm_update_dp_max, the pricing of a realized hypothesis, mm_set_mapq2 over the elected chain and its admissible rivals.
+// Rivals, minimap2's parent rule and the RNA MAPQ: the rival lifecycle, mm_set_parent over the chain-stage hits, mm_update_dp_max, the pricing of a realized hypothesis, the MAPQ of the elected record against its rivals.
 #include "rna.h"
 
 #include "../core/core.h"
@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <tuple>
 #include <utility>
 
 /**** rival_lifecycle ****/
@@ -173,7 +174,7 @@ namespace {
 
 // A hypothesis's realized DP maximum as election evidence: present, realized,
 // and strictly positive. Anything else is "no evidence", which the election
-// and the dp2 selection both treat as absence rather than as a low score.
+// treats as absence rather than as a low score.
 bool election_evidence(const RnaRealizedHypothesis& hypothesis,
                        int& score) noexcept {
   if (!hypothesis.realized || !hypothesis.dp_maximum.has_value())
@@ -276,35 +277,6 @@ std::size_t rna_elect_primary_rank_recal(
              : raw_winner;
 }
 
-std::optional<std::size_t>
-rna_select_dp2_owner(const std::vector<RnaRealizedHypothesis>& hypotheses,
-                     std::size_t elected) noexcept {
-  std::optional<std::size_t> owner;
-  int best_dp = 0;
-  int best_catalogue = 0;
-  for (std::size_t i = 0; i < hypotheses.size(); ++i) {
-    if (i == elected)
-      continue;
-    const RnaRealizedHypothesis& hypothesis = hypotheses[i];
-    if (!competes_for_primary(hypothesis))
-      continue;
-    // A shadow of the incumbent (RnaRealizedHypothesis::shadow) carries the
-    // committed placement's own maximum; it never supplies dp2.
-    if (hypothesis.shadow)
-      continue;
-    int dp = 0;
-    if (!election_evidence(hypothesis, dp))
-      continue;
-    if (!owner.has_value() || dp > best_dp ||
-        (dp == best_dp && hypothesis.catalogue_index < best_catalogue)) {
-      owner = i;
-      best_dp = dp;
-      best_catalogue = hypothesis.catalogue_index;
-    }
-  }
-  return owner;
-}
-
 } // namespace rna
 } // namespace lr
 } // namespace cpu
@@ -317,8 +289,7 @@ namespace cpu {
 namespace lr {
 namespace rna {
 
-void rna_parent_set(std::vector<RnaParentHit>& r, float mask_level,
-                    int sub_diff) {
+void rna_parent_set(std::vector<RnaParentHit>& r, float mask_level) {
   const int n = static_cast<int>(r.size());
   if (n <= 0)
     return;
@@ -359,7 +330,7 @@ void rna_parent_set(std::vector<RnaParentHit>& r, float mask_level,
       if (ei > x)
         uncov_len += ei - x;
       for (j = 0; j < k; ++j) {
-        RnaParentHit& rp = r[w[j]];
+        const RnaParentHit& rp = r[w[j]];
         const int sj = rp.qs;
         const int ej = rp.qe;
         if (ej <= si || sj >= ei)
@@ -374,21 +345,7 @@ void rna_parent_set(std::vector<RnaParentHit>& r, float mask_level,
             static_cast<float>(ol) / static_cast<float>(min) -
                     static_cast<float>(uncov_len) / static_cast<float>(max) >
                 mask_level) {
-          bool cnt_sub = false;
           ri.parent = rp.parent;
-          rp.subsc = rp.subsc > ri.score ? rp.subsc : ri.score;
-          if (ri.cnt >= rp.cnt)
-            cnt_sub = true;
-          // The last condition excludes identical hits after DP.
-          if (rp.has_dp && ri.has_dp &&
-              (rp.rid != ri.rid || rp.rs != ri.rs || rp.re != ri.re ||
-               ol != min)) {
-            rp.dp_max2 = rp.dp_max2 > ri.dp_max ? rp.dp_max2 : ri.dp_max;
-            if (rp.dp_max - ri.dp_max <= sub_diff)
-              cnt_sub = true;
-          }
-          if (cnt_sub)
-            ++rp.n_sub;
           break;
         }
       }
@@ -396,7 +353,6 @@ void rna_parent_set(std::vector<RnaParentHit>& r, float mask_level,
     if (j == k) {
       w[static_cast<std::size_t>(k++)] = i;
       ri.parent = i;
-      ri.n_sub = 0;
     }
   }
 }
@@ -535,25 +491,33 @@ rna_realized_query_span(const RnaSpliceRealizationResult& result) noexcept {
 } // namespace fa::cpu::lr::rna
 
 /**** chain_mapq ****/
-// The RNA mapping quality: minimap2's mm_set_mapq2 branch structure evaluated over the
-// committed fine chain, the coarse catalogue's rivals and, with CIGAR output, the
-// realized primary's DP score and identity. A pure function of its evidence.
+// The RNA mapping quality, a pure function of its evidence. Map-only output prices the
+// committed fine chain against the catalogue's rivals in the shape of minimap2's
+// mm_set_mapq2; a record with a CIGAR is priced by the odds of every other place.
 //
-//   map-only (dp1 == 0):  q = pen * 40 * (1 - x) * ln(f1)                          [A]
-//   CIGAR, dp2 == 0:      q = identity * pen * 40 * (1 - x) * ln(dp1/a)            [B]
-//   CIGAR, dp2 > 0:       q = identity * pen * 40 * (1 - x_c^2) * ln(dp1/a)        [C]
 //   pen = min(min(1, 0.01*f1), cnt > 10 ? 1 : 0.1*cnt, clip((qcov/read_len)/tau, 0, 1))
-//   x   = max(max(sib_f2, 20)/f1, max_i s_i, v)
 //   s_i = (rs_i/rs1) * (chained_i ? max(f_i, 20)/f1 : 1), 1 on an exact tie, over the
 //         rivals that pass the mask_level test
-//   v   = min(1, damp * rs2/rs1), rs2 the largest catalogue vote at any other locus
-//   C only: rho = dp2/dp1, x_c = max(rho * x, x_floor),
-//           x_floor = max(max(sib_f2, 20)/f1, max_i {s_i : rival i not realized})
-//   C only: q = min(q, (int)(6.02 * 0.6 * identity^2 * (dp1 - dp2)/a + 0.499))
-//   q -= (int)(4.343 * ln(n_sub + 1) + 0.499), clamped to [0, 60]
 //
-// n_sub counts the admissible chained rivals with cnt_i >= cnt, plus the dp2 owner when
-// dp1 - dp2 <= sub_diff (minimap2's DP rule).
+// Map-only (dp1 == 0):
+//   q = (int)(pen * 40 * (1 - x) * ln(f1)) - (int)(4.343 * ln(n_sub + 1) + 0.499)
+//   x = max(max(sib_f2, 20)/f1, max_i s_i, v)
+//   v = min(1, damp * rs2/rs1), rs2 the largest catalogue vote at any other locus
+//   n_sub counts the admissible chained rivals with cnt_i >= cnt.
+//
+// With a CIGAR:
+//   q = (int)(min(identity * pen * 40 * ln(dp1/a), -10 log10(S)) + 0.499)
+//   S = sum of 10^(-m/10) over the other places, m being
+//   - for a rival aligned on the record's bases, E * own, plus 7 when only the record has
+//     an intron, less 7 when only the rival has one. own is the rival's differences less
+//     the record's over the read bases both cover, a gap counting once; E is one base's
+//     worth, -10 log10(divergence of the record) within 3..20.
+//   - for a place never aligned, 150 * (1 - its share of the record's score), at least 0:
+//     max(sib_f2, 20)/f1 for the window's second chain, rs_last/rs1 for the entries cut
+//     behind a full catalogue's last one, and the largest s_i over the chained rivals never
+//     aligned, plus 0.3 when the record has no intron.
+//
+// Both are clamped to [0, 60].
 //
 // Differences from minimap2:
 //   - min_chain_score is the spliced chain's own min_sc = 20, not 40.
@@ -561,11 +525,9 @@ rna_realized_query_span(const RnaSpliceRealizationResult& result) noexcept {
 //   - v has no minimap2 analogue. It reads the coarse catalogue, so a second locus the
 //     read's k-mers vote for counts even if it was never chained; it is damped because
 //     nothing tested it. The catalogue is ordered by vote, so rs2 bounds every rival's.
-//   - Only a few rivals are realized, so an unrealized rival keeps its undamped
-//     strength through x_floor, while rho bounds the realized ones. An
-//     unrealized exact tie gives x_c = 1 and q = 0.
-//   - The near-tie cap's 6.02 is scaled by kRnaChainMapqBwaCapScale, and the final
-//     "mapq 0 -> 1 when dp1 > dp2" floor is not applied.
+//   - With a CIGAR there is no chain or DP ratio, no near-tie cap and no n_sub: a chain
+//     loses score at each intron and a vote loses the words across it, so both favour a
+//     copy without introns, whatever the bases say.
 //   - Rival votes come from the deduplicated catalogue, whose strand-blind window dedup
 //     keeps the winner's own opposite-strand mirror out of the rivals.
 //   - double and std::log instead of float and logf, so a value on an integer boundary
@@ -577,10 +539,16 @@ namespace {
 
 // minimap2's per-rival chain-score floor in subsc, at min_sc.
 double chain_ratio(const RnaChainMapqEvidence& evidence,
-                   const RnaChainMapqRival& rival) noexcept {
-  return static_cast<double>(
-             std::max(rival.chain_score, kRnaChainMapqMinChainScore)) /
+                   int chain_score) noexcept {
+  return static_cast<double>(std::max(chain_score, kRnaChainMapqMinChainScore)) /
          static_cast<double>(evidence.f1);
+}
+
+// A vote against the record's.
+double vote_ratio(const RnaChainMapqEvidence& evidence,
+                  std::int64_t rank_score) noexcept {
+  return static_cast<double>(std::max<std::int64_t>(0, rank_score)) /
+         static_cast<double>(std::max<std::int64_t>(1, evidence.rank1_score));
 }
 
 } // namespace
@@ -609,7 +577,6 @@ bool rna_chain_mapq_admissible(const RnaChainMapqEvidence& evidence,
 
 namespace {
 
-// The per-rival verdict, except `counted`'s DP rule, which rna_chain_mapq fills.
 RnaChainMapqRivalVerdict
 rna_chain_mapq_rival_verdict(const RnaChainMapqEvidence& evidence,
                              const RnaChainMapqRival& rival) noexcept {
@@ -622,18 +589,93 @@ rna_chain_mapq_rival_verdict(const RnaChainMapqEvidence& evidence,
   if (verdict.tie) {
     verdict.strength = 1.0;
   } else {
-    const double winner_vote =
-        static_cast<double>(std::max<std::int64_t>(1, evidence.rank1_score));
-    verdict.strength =
-        static_cast<double>(std::max<std::int64_t>(0, rival.rank_score)) /
-        winner_vote;
+    verdict.strength = vote_ratio(evidence, rival.rank_score);
     if (rival.chained)
-      verdict.strength *= chain_ratio(evidence, rival);
-    else if (evidence.unchained_zero)
-      verdict.strength = 0.0;
+      verdict.strength *= chain_ratio(evidence, rival.chain_score);
   }
-  verdict.counted = rival.chained && rival.chain_anchors >= evidence.cnt;
   return verdict;
+}
+
+// The map-only price.
+int chain_price(const RnaChainMapqEvidence& evidence,
+                const std::vector<RnaChainMapqRivalVerdict>& judged,
+                RnaChainMapqBreakdown& terms) {
+  // The committed window's sibling chain enters x with a rival chain's floor.
+  double x = chain_ratio(evidence, evidence.sib_f2);
+  // The damped disjoint-vote floor v, from the catalogue's demoted locus rather than the
+  // rivals below, which often do not include it. Guarded so damp = 0 performs no float
+  // operation.
+  if (evidence.disjoint_vote_damp > 0.0) {
+    const double demoted_vote =
+        evidence.disjoint_vote_damp *
+        static_cast<double>(std::max<std::int64_t>(0, evidence.rank2_score)) /
+        static_cast<double>(std::max<std::int64_t>(1, evidence.rank1_score));
+    x = std::max(x, std::min(1.0, demoted_vote));
+  }
+  int n_sub = 0;
+  for (std::size_t i = 0; i < evidence.rivals.size(); ++i) {
+    if (!judged[i].admissible)
+      continue;
+    x = std::max(x, judged[i].strength);
+    if (evidence.rivals[i].chained &&
+        evidence.rivals[i].chain_anchors >= evidence.cnt)
+      ++n_sub;
+  }
+  terms.x_used = x;
+  terms.n_sub = n_sub;
+  return truncate_to_int(terms.pen * kRnaChainMapqCoef * (1.0 - x) *
+                         std::log(static_cast<double>(evidence.f1))) -
+         truncate_to_int(4.343 * std::log(static_cast<double>(n_sub) + 1.0) +
+                         0.499);
+}
+
+// The price with a CIGAR.
+int aligned_price(const RnaChainMapqEvidence& evidence,
+                  const std::vector<RnaChainMapqRivalVerdict>& judged,
+                  RnaChainMapqBreakdown& terms) {
+  const auto odds = [](double phred) { return std::pow(10.0, -0.1 * phred); };
+  const auto share_odds = [&odds](double share) {
+    return odds(std::max(0.0, kRnaOwnSharePhred * (1.0 - share)));
+  };
+  const double base_phred =
+      evidence.divergence > 0.0
+          ? std::clamp(-10.0 * std::log10(evidence.divergence),
+                       kRnaOwnBaseMinPhred, kRnaOwnBaseMaxPhred)
+          : kRnaOwnBaseMaxPhred;
+  double others = 0.0;
+  double unaligned = 0.0;
+  for (std::size_t i = 0; i < evidence.rivals.size(); ++i) {
+    const RnaChainMapqRival& rival = evidence.rivals[i];
+    if (rival.aligned) {
+      double own = base_phred * rival.own_bases;
+      if (evidence.spliced != rival.spliced)
+        own += evidence.spliced ? kRnaOwnIntronPhred : -kRnaOwnIntronPhred;
+      others += odds(own);
+    } else if (judged[i].admissible && rival.chained && !rival.realized_dp) {
+      unaligned = std::max(unaligned, judged[i].strength);
+    }
+  }
+  if (evidence.sib_f2 > 0) {
+    terms.sibling_share = chain_ratio(evidence, evidence.sib_f2);
+    others += share_odds(terms.sibling_share);
+  }
+  if (evidence.cut_score > 0) {
+    terms.cut_share = vote_ratio(evidence, evidence.cut_score);
+    others += share_odds(terms.cut_share);
+  }
+  if (unaligned > 0.0) {
+    terms.unaligned_share = unaligned;
+    // Against an intronless record a chain gets back what its introns cost it.
+    others += share_odds(unaligned +
+                         (evidence.spliced ? 0.0 : kRnaOwnIntronShare));
+  }
+  terms.other_odds = others;
+  double price =
+      terms.identity * terms.pen * kRnaChainMapqCoef *
+      std::log(evidence.dp1 / static_cast<double>(std::max(1, evidence.match_sc)));
+  if (others > 0.0)
+    price = std::min(price, -10.0 * std::log10(others));
+  return truncate_to_int(std::max(0.0, price) + 0.499);
 }
 
 } // namespace
@@ -641,167 +683,55 @@ rna_chain_mapq_rival_verdict(const RnaChainMapqEvidence& evidence,
 int rna_chain_mapq(const RnaChainMapqEvidence& evidence,
                    RnaChainMapqBreakdown* breakdown,
                    std::vector<RnaChainMapqRivalVerdict>* verdicts) {
-  if (breakdown != nullptr)
-    *breakdown = RnaChainMapqBreakdown();
-  if (verdicts != nullptr) {
-    verdicts->clear();
-    verdicts->reserve(evidence.rivals.size());
-  }
-  if (evidence.f1 <= 0) {
-    if (verdicts != nullptr)
-      for (const RnaChainMapqRival& rival : evidence.rivals)
-        verdicts->push_back(rna_chain_mapq_rival_verdict(evidence, rival));
-    return 0;
-  }
-
-  const double f1 = static_cast<double>(evidence.f1);
-  const double dp1 = evidence.dp1;
-  const double dp2 = evidence.dp2;
-
-  // The committed window's sibling chain enters x with the same floor. It is never
-  // realized, so it also seeds x_floor.
-  const double sib_limb = static_cast<double>(std::max(
-                              evidence.sib_f2, kRnaChainMapqMinChainScore)) /
-                          f1;
-  double x = sib_limb;
-  double x_floor = sib_limb;
-  int f2 = std::max(evidence.sib_f2, 0);
-  int n_sub = 0;
-  int admissible_rivals = 0;
-  int tie_rivals = 0;
-  double vote_ratio = 0.0;
-  const double winner_vote =
-      static_cast<double>(std::max<std::int64_t>(1, evidence.rank1_score));
-  // The damped disjoint-vote floor v, from the catalogue's demoted locus rather than
-  // the rivals below, which often do not include it. It reaches x only: not f2, n_sub,
-  // x_floor or vote_ratio. Guarded so damp = 0 performs no float operation.
-  if (evidence.disjoint_vote_damp > 0.0) {
-    const double demoted_vote =
-        evidence.disjoint_vote_damp *
-        static_cast<double>(std::max<std::int64_t>(0, evidence.rank2_score)) /
-        winner_vote;
-    x = std::max(x, std::min(1.0, demoted_vote));
-  }
-
   std::vector<RnaChainMapqRivalVerdict> local;
   std::vector<RnaChainMapqRivalVerdict>& judged =
       verdicts != nullptr ? *verdicts : local;
+  judged.clear();
+  judged.reserve(evidence.rivals.size());
+  RnaChainMapqBreakdown terms;
+  if (evidence.sib_f2 > 0)
+    terms.f2 = evidence.sib_f2;
   for (const RnaChainMapqRival& rival : evidence.rivals) {
     judged.push_back(rna_chain_mapq_rival_verdict(evidence, rival));
-    RnaChainMapqRivalVerdict& verdict = judged.back();
-    if (!verdict.admissible)
+    if (!judged.back().admissible)
       continue;
-    ++admissible_rivals;
-    if (verdict.tie)
-      ++tie_rivals;
-    vote_ratio = std::max(
-        vote_ratio,
-        static_cast<double>(std::max<std::int64_t>(0, rival.rank_score)) /
-            winner_vote);
-    if (rival.chained) {
-      f2 = std::max(f2, rival.chain_score);
-      bool counts = rival.chain_anchors >= evidence.cnt;
-      // minimap2's DP rule for the realized rival: within sub_diff of the primary it
-      // counts whatever its anchor count; a per-rival OR, as in mm_set_parent.
-      if (rival.owns_dp2 && dp1 > 0.0 && dp2 > 0.0 &&
-          dp1 - dp2 <= static_cast<double>(evidence.sub_diff))
-        counts = true;
-      verdict.counted = counts;
-      if (counts)
-        ++n_sub;
-    }
-    x = std::max(x, verdict.strength);
-    // A rival that was never realized is invisible to rho and keeps its undamped
-    // strength in x_floor; a realized one is already bounded by rho (dp2 is the
-    // largest realized non-elected maximum).
-    if (!(rival.realized_dp || rival.owns_dp2))
-      x_floor = std::max(x_floor, verdict.strength);
+    ++terms.rivals_admissible;
+    if (judged.back().tie)
+      ++terms.rivals_tie;
+    terms.vote_ratio =
+        std::max(terms.vote_ratio, vote_ratio(evidence, rival.rank_score));
+    if (rival.chained)
+      terms.f2 = std::max(terms.f2, rival.chain_score);
   }
-  if (evidence.parent_rule)
-    n_sub = evidence.parent_n_sub;
+  if (evidence.f1 <= 0) {
+    if (breakdown != nullptr)
+      *breakdown = RnaChainMapqBreakdown();
+    return 0;
+  }
+
   // minimap2's pen, with the query-coverage brake as a third limb in place of the
   // rep_len discount.
-  const double pen_s1 = evidence.f1 > 100 ? 1.0 : 0.01 * f1;
-  double pen =
+  const double pen_s1 =
+      evidence.f1 > 100 ? 1.0 : 0.01 * static_cast<double>(evidence.f1);
+  const double pen_cnt =
       evidence.cnt > 10 ? 1.0 : 0.1 * static_cast<double>(evidence.cnt);
-  pen = std::min(pen_s1, pen);
   // The denominator is read_len unless the evidence names its own (a piece's region).
   const double qcov =
       static_cast<double>(evidence.selected_query_covered_bases) /
       static_cast<double>(std::max(1, evidence.qcov_bases > 0
                                           ? evidence.qcov_bases
                                           : evidence.read_len));
-  const double qcov_brake =
-      std::min(1.0, std::max(0.0, qcov / evidence.qcov_tau));
-  pen = std::min(pen, qcov_brake);
+  terms.qcov_brake = std::min(1.0, std::max(0.0, qcov / evidence.qcov_tau));
+  terms.pen = std::min(std::min(pen_s1, pen_cnt), terms.qcov_brake);
+  terms.dp_branch = evidence.dp1 > 0.0;
+  if (terms.dp_branch)
+    terms.identity = evidence.identity;
 
-  const double match_sc = static_cast<double>(std::max(1, evidence.match_sc));
-  const bool dp_branch = dp1 > 0.0;
-  // Branch C fires when a rival was realized: rho = dp2/dp1 damps x by how close that
-  // rival came at base level, and x_floor keeps the rivals rho cannot describe at their
-  // undamped strength.
-  const bool branch_c = dp_branch && dp2 > 0.0;
-  double rho = 0.0;
-  double x_c = x;
-  if (branch_c) {
-    rho = dp2 / dp1;
-    x_c = std::max(rho * x, x_floor);
-  }
-  int mapq;
-  if (branch_c) {
-    // Branch C: the committed hypothesis is scored on the square of the damped
-    // ambiguity.
-    mapq = truncate_to_int(evidence.identity * pen * kRnaChainMapqCoef *
-                           (1.0 - x_c * x_c) * std::log(dp1 / match_sc));
-  } else if (dp_branch) {
-    // Branch B: aligned, but no realized rival to damp against.
-    mapq = truncate_to_int(evidence.identity * pen * kRnaChainMapqCoef *
-                           (1.0 - x) * std::log(dp1 / match_sc));
-  } else {
-    // Branch A: map-only, scored on the chain alone.
-    mapq = truncate_to_int(pen * kRnaChainMapqCoef * (1.0 - x) * std::log(f1));
-  }
-  // minimap2's BWA-MEM-like near-tie cap, in minimap2's order: inside the realized
-  // branch, before the n_sub subtraction, and only when both realized maxima exist. A
-  // min, so it can only demote.
-  int bwa_cap = -1;
-  bool bwa_cap_bound = false;
-  if (branch_c) {
-    bwa_cap =
-        truncate_to_int(6.02 * kRnaChainMapqBwaCapScale * evidence.identity *
-                            evidence.identity * (dp1 - dp2) / match_sc +
-                        0.499);
-    if (bwa_cap < mapq) {
-      mapq = bwa_cap;
-      bwa_cap_bound = true;
-    }
-  }
-  // minimap2's n_sub penalty.
-  mapq -= truncate_to_int(4.343 * std::log(static_cast<double>(n_sub) + 1.0) +
-                          0.499);
-  mapq = std::max(0, mapq);
-  mapq = std::min(60, mapq);
-
-  if (breakdown != nullptr) {
-    breakdown->rivals_total = static_cast<int>(evidence.rivals.size());
-    breakdown->rivals_admissible = admissible_rivals;
-    breakdown->rivals_tie = tie_rivals;
-    breakdown->f2 = f2;
-    breakdown->n_sub = n_sub;
-    breakdown->vote_ratio = vote_ratio;
-    breakdown->x_used = x;
-    breakdown->pen = pen;
-    breakdown->qcov_brake = qcov_brake;
-    breakdown->identity = dp_branch ? evidence.identity : 1.0;
-    breakdown->dp_branch = dp_branch;
-    breakdown->branch_c = branch_c;
-    breakdown->rho = rho;
-    breakdown->x_floor = x_floor;
-    breakdown->x_c = x_c;
-    breakdown->bwa_cap = bwa_cap;
-    breakdown->bwa_cap_bound = bwa_cap_bound;
-  }
-  return mapq;
+  const int mapq = terms.dp_branch ? aligned_price(evidence, judged, terms)
+                                   : chain_price(evidence, judged, terms);
+  if (breakdown != nullptr)
+    *breakdown = terms;
+  return std::min(60, std::max(0, mapq));
 }
 
 } // namespace fa::cpu::lr::rna
@@ -985,10 +915,8 @@ void price_hypothesis(RnaRealizedHypothesis& h,
 
 // mm_set_parent over hits already in their stage's order, less the hits whose owner
 // `left_out` marks.
-std::vector<RnaParentHit> parent_regions(const Lifecycle& lc,
-                                         const std::vector<RnaParentHit>& ordered,
+std::vector<RnaParentHit> parent_regions(const std::vector<RnaParentHit>& ordered,
                                          const std::vector<char>* left_out) {
-  const auto& parent_sub_diff = lc.parent_sub_diff;
   std::vector<rna::RnaParentHit> regions;
   regions.reserve(ordered.size());
   for (const rna::RnaParentHit& hit : ordered) {
@@ -998,7 +926,7 @@ std::vector<RnaParentHit> parent_regions(const Lifecycle& lc,
       continue;
     regions.push_back(hit);
   }
-  rna::rna_parent_set(regions, kParentMaskLevel, parent_sub_diff);
+  rna::rna_parent_set(regions, kParentMaskLevel);
   return regions;
 }
 
@@ -1052,10 +980,6 @@ void append_dp_hits(const Lifecycle& lc, std::size_t i,
     hit.qs = evidence.query_begin;
     hit.qe = evidence.query_end;
     hit.score = evidence.chain_score;
-    hit.cnt = evidence.region_anchor_count;
-    hit.rid = h.reference_id;
-    hit.rs = segment.pos;
-    hit.re = segment.target_end;
     hit.has_dp = true;
     hit.dp_max = evidence.dp_maximum;
     hit.accounting.matches = segment.matches;
@@ -1073,14 +997,13 @@ void append_dp_hits(const Lifecycle& lc, std::size_t i,
 
 // The pieces from the after-election regions `dp` and the chain stage's `chain`,
 // rebuilt from scratch: every after-DP primary but the elected family's own regions, in
-// hit order, unless its hypothesis is at the place of a printed record. Its children
-// less its shadows are counted as mm_set_parent counts them.
+// hit order, unless its hypothesis is at the place of a printed record, with its children
+// less its shadows.
 void decide_pieces(const ReadFacts& facts, Lifecycle& lc,
                    const std::vector<RnaParentHit>& dp,
                    const std::vector<RnaParentHit>& chain) {
   auto& pieces = lc.pieces;
   auto& lifecycle_elected = lc.lifecycle_elected;
-  auto& parent_sub_diff = lc.parent_sub_diff;
   auto& hypotheses = lc.hypotheses;
   pieces.clear();
   for (std::size_t j = 1; j < dp.size(); ++j) {
@@ -1098,8 +1021,6 @@ void decide_pieces(const ReadFacts& facts, Lifecycle& lc,
       continue;
     PieceRegion piece;
     piece.region = region;
-    piece.region.n_sub = 0;
-    piece.region.dp_max2 = 0;
     const auto add_child = [&](std::size_t child_owner) {
       if (child_owner != owner &&
           std::find(piece.children.begin(), piece.children.end(),
@@ -1109,35 +1030,9 @@ void decide_pieces(const ReadFacts& facts, Lifecycle& lc,
     for (std::size_t c = j + 1; c < dp.size(); ++c) {
       const rna::RnaParentHit& child = dp[c];
       const std::size_t child_owner = static_cast<std::size_t>(child.owner);
-      if (child.parent != static_cast<int>(j) ||
-          (child_owner != owner && same_place(facts, lc, owner, child_owner)))
-        continue;
-      const int si = child.qs;
-      const int ei = child.qe;
-      const int sj = region.qs;
-      const int ej = region.qe;
-      const int min = std::min(ej - sj, ei - si);
-      const int ol = si < sj ? (ei < sj ? 0 : ei < ej ? ei - sj : ej - sj)
-                             : (ej < si ? 0 : ej < ei ? ej - si : ei - si);
-      bool cnt_sub = child.cnt >= region.cnt;
-      if (region.has_dp && child.has_dp &&
-          (region.rid != child.rid || region.rs != child.rs ||
-           region.re != child.re || ol != min)) {
-        piece.region.dp_max2 = std::max(piece.region.dp_max2, child.dp_max);
-        if (region.dp_max - child.dp_max <= parent_sub_diff)
-          cnt_sub = true;
-      }
-      if (cnt_sub)
-        ++piece.region.n_sub;
-      add_child(child_owner);
-    }
-    for (std::size_t c = j + 1; c < dp.size() && !piece.dp2_owner; ++c) {
-      const rna::RnaParentHit& child = dp[c];
-      const std::size_t child_owner = static_cast<std::size_t>(child.owner);
-      if (child.parent == static_cast<int>(j) && piece.region.dp_max2 > 0 &&
-          child.dp_max == piece.region.dp_max2 && child_owner != owner &&
+      if (child.parent == static_cast<int>(j) &&
           !same_place(facts, lc, owner, child_owner))
-        piece.dp2_owner = child_owner;
+        add_child(child_owner);
     }
     // Its chain's chain-stage children, when that chain was a primary there.
     for (std::size_t e = 0; e < chain.size(); ++e) {
@@ -1260,8 +1155,7 @@ void build_hypotheses(const ReadFacts& facts, const ReadState& rs,
       h.coverage_ok =
           rna::anchor_union_query_coverage(*h.bundle, h.query_covered_bases);
       if (h.klass == rna::RnaRivalClass::CoPrimary) {
-        // A co-primary explains different query bases, so it is neither an election
-        // candidate nor dp2/n_sub evidence; its admission is read by the traces only.
+        // A co-primary explains different query bases, so it is no election candidate.
         h.admitted = rna::rna_coprimary_admitted(
             h.chain_score, h.chain_anchors,
             rna::rna_uncovered_query_bases(incumbent_span, rival_span));
@@ -1308,7 +1202,7 @@ std::vector<std::size_t> queue_realizations(const ReadFacts& facts, ReadState& r
   // rival with a reportable anchor union, shadows left out, in the queue's order. Each
   // primary the queue does not hold is realized after it, outside its budget, and
   // classed a co-primary: it takes no part in the election, the recalibration, the
-  // dp2 owner, the MAPQ's prices or the runner-ups.
+  // primary's MAPQ or the runner-ups.
   {
     std::vector<std::size_t> order;
     for (std::size_t i = 0; i < hypotheses.size(); ++i) {
@@ -1331,16 +1225,12 @@ std::vector<std::size_t> queue_realizations(const ReadFacts& facts, ReadState& r
       hit.qs = span.begin;
       hit.qe = span.end;
       hit.score = h.chain_score;
-      hit.cnt = h.chain_anchors;
-      hit.rid = h.reference_id;
-      hit.rs = h.summary->first_reference_begin;
-      hit.re = h.summary->last_reference_end;
       hit.owner = static_cast<int>(i);
       hit.catalogue = h.catalogue_index;
       parent_chain_hits.push_back(hit);
     }
     const std::vector<rna::RnaParentHit> regions =
-        parent_regions(lc, parent_chain_hits, nullptr);
+        parent_regions(parent_chain_hits, nullptr);
     for (std::size_t j = 0; j < regions.size(); ++j) {
       const std::size_t i = static_cast<std::size_t>(regions[j].owner);
       if (regions[j].parent != static_cast<int>(j) || i == 0 ||
@@ -1361,11 +1251,9 @@ std::vector<std::size_t> queue_realizations(const ReadFacts& facts, ReadState& r
 // divergence-amplified scale and elects on that alone; here the election combines
 // the raw and recalibrated prices (rna_elect_primary_rank_recal), since the
 // recalibrated scale alone is blind to the aligned-mass differences the raw one
-// carries. dp_maximum stays the raw segment-0 price, the currency the MAPQ is
-// calibrated on, so when a flip leaves the demoted incumbent's raw dp2 above the
-// winner's dp1, branch C sees rho > 1 and lowers the MAPQ. Everything here fails
-// open: a gate that does not fire, a missing divergence estimate or missing
-// accounting leaves the read on raw prices.
+// carries. dp_maximum stays the raw segment-0 price. Everything here fails open: a gate
+// that does not fire, a missing divergence estimate or missing accounting leaves the
+// read on raw prices.
 void rank_recalibrate(const ReadFacts& facts, Lifecycle& lc,
                       const RnaSpliceRealizationResult& realized) {
   auto& hypotheses = lc.hypotheses;
@@ -1479,14 +1367,13 @@ void rank_recalibrate(const ReadFacts& facts, Lifecycle& lc,
 }
 
 // The lifecycle's stage (5) up to the adoption: the election, the shadow rule against
-// the elected hypothesis, the dp2 owner, and the pieces after the election.
+// the elected hypothesis, and the pieces after the election.
 void elect_and_decide_pieces(const ReadFacts& facts, Lifecycle& lc,
                              const RnaSpliceRealizationResult& realized) {
   auto& lifecycle_elected = lc.lifecycle_elected;
   auto& rank_recal_fired = lc.rank_recal_fired;
   auto& hypotheses = lc.hypotheses;
   const auto& max_intron = facts.max_intron;
-  auto& lifecycle_dp2_owner = lc.lifecycle_dp2_owner;
   const auto& read_len = facts.read_len;
   const auto& rctx = facts.rctx;
   auto& pieces_chain = lc.pieces_chain;
@@ -1512,8 +1399,6 @@ void elect_and_decide_pieces(const ReadFacts& facts, Lifecycle& lc,
           rna::rna_same_place(winner_geometry, other_geometry, max_intron);
     }
   }
-  lifecycle_dp2_owner =
-      rna::rna_select_dp2_owner(hypotheses, lifecycle_elected);
   // The pieces, after the election: every realized region, repriced by
   // mm_update_dp_max and in mm_hit_sort's order with the elected family's regions
   // first (they own the query they cover), through mm_set_parent less the elected
@@ -1561,8 +1446,8 @@ void elect_and_decide_pieces(const ReadFacts& facts, Lifecycle& lc,
     std::vector<char> left_out(hypotheses.size(), 0);
     for (std::size_t i = 0; i < hypotheses.size(); ++i)
       left_out[i] = i != lifecycle_elected && hypotheses[i].shadow ? 1 : 0;
-    pieces_chain = parent_regions(lc, parent_chain_hits, &left_out);
-    decide_pieces(facts, lc, parent_regions(lc, dp_hits, &left_out), pieces_chain);
+    pieces_chain = parent_regions(parent_chain_hits, &left_out);
+    decide_pieces(facts, lc, parent_regions(dp_hits, &left_out), pieces_chain);
     pieces_dp_input = std::move(dp_hits);
     pieces_left_out = std::move(left_out);
   }
@@ -1575,28 +1460,124 @@ void elect_and_decide_pieces(const ReadFacts& facts, Lifecycle& lc,
 
 namespace fa::cpu::lr::rna {
 
+namespace {
+
+// One realized segment as the MAPQ weighs it against another place's.
+struct OwnAlignment {
+  const AlignResult* segment = nullptr;
+  const std::vector<std::uint32_t>* cigar = nullptr;
+  int reference_id = -1;
+  bool spliced = false; // its family has an intron
+};
+
+// Segment s of a realization that is not refused.
+OwnAlignment own_alignment(const RnaSpliceRealizationResult& result,
+                           int reference_id, std::size_t s) {
+  const RnaSpliceHypothesisResult& winner = *rna_winning_hypothesis(result);
+  OwnAlignment own;
+  own.segment = &result.segments[s];
+  own.cigar = &winner.segment_cigars[s];
+  own.reference_id = reference_id;
+  own.spliced =
+      std::any_of(winner.region_evidence.begin(), winner.region_evidence.end(),
+                  [](const SpliceRegionEvidence& e) { return e.is_spliced; });
+  return own;
+}
+
+// The alignment's differences on the forward read bases [begin, end): mismatched bases and
+// gaps, each gap once. An ambiguous base is no difference.
+int own_differences(const ReadFacts& facts, const OwnAlignment& own, int begin,
+                    int end) {
+  const AlignResult& segment = *own.segment;
+  const std::vector<std::uint8_t>& reference =
+      (*facts.rctx.ref.encoded)[static_cast<std::size_t>(own.reference_id)];
+  const std::vector<std::uint8_t>& query =
+      segment.is_reverse ? facts.rc_enc : facts.fwd_enc;
+  int at = segment.query_start;
+  if (segment.is_reverse) {
+    at = facts.read_len - segment.query_end;
+    std::tie(begin, end) =
+        std::pair{facts.read_len - end, facts.read_len - begin};
+  }
+  std::size_t target = static_cast<std::size_t>(segment.pos);
+  int differences = 0;
+  for (const std::uint32_t encoded : *own.cigar) {
+    const int length = static_cast<int>(encoded >> 4);
+    switch (encoded & 0xfu) {
+    case 0: // M
+    case 7: // =
+    case 8: // X
+      for (int i = std::max(0, begin - at); i < length && at + i < end; ++i) {
+        const std::uint8_t q = query[static_cast<std::size_t>(at + i)];
+        const std::uint8_t t = reference[target + static_cast<std::size_t>(i)];
+        differences += q <= 3 && t <= 3 && q != t;
+      }
+      at += length;
+      target += static_cast<std::size_t>(length);
+      break;
+    case 1: // I
+      differences += at >= begin && at < end;
+      at += length;
+      break;
+    case 2: // D
+      differences += at > begin && at < end;
+      target += static_cast<std::size_t>(length);
+      break;
+    case 3: // N
+      target += static_cast<std::size_t>(length);
+      break;
+    default:
+      break;
+    }
+  }
+  return differences;
+}
+
+// The alignment's differences per aligned base, a gap counting once.
+double own_divergence(const OwnAlignment& own) {
+  RnaRankRecalAccounting accounting;
+  accounting.matches = own.segment->matches;
+  accounting.mismatches = own.segment->mismatches;
+  accounting.ambiguities = own.segment->ambiguities;
+  accounting.cigar = own.cigar->data();
+  accounting.cigar_len = own.cigar->size();
+  return 1.0 - rna_event_identity(accounting);
+}
+
+// Enters a rival's alignment beside the record's: its intron, and its differences less the
+// record's over the read bases both cover.
+void weigh_alignment(const ReadFacts& facts, const OwnAlignment& record,
+                     const OwnAlignment& other, RnaChainMapqRival& rival) {
+  const int begin =
+      std::max(record.segment->query_start, other.segment->query_start);
+  const int end = std::min(record.segment->query_end, other.segment->query_end);
+  rival.aligned = true;
+  rival.spliced = other.spliced;
+  rival.own_bases = end <= begin
+                        ? 0
+                        : own_differences(facts, other, begin, end) -
+                              own_differences(facts, record, begin, end);
+}
+
+} // namespace
+
 // The committed record's chain MAPQ evidence in the committed frame: its chain, vote,
-// coverage, identity and realized DP maxima, and every other hypothesis as a rival.
+// coverage and alignment, and every other hypothesis as a rival.
 void committed_chain_evidence(const ReadFacts& facts, const ReadState& rs,
                               const Lifecycle& lc, const Committed& cf,
                               const std::optional<int>& committed_dp_max,
-                              const std::optional<int>& rival_dp_max,
                               const RnaSpliceRealizationResult& realized,
                               RnaChainMapqEvidence& chain_evidence) {
   const auto& committed_path = cf.committed_path;
   const auto& committed_siblings = cf.committed_siblings;
   const auto& committed_path_summary = cf.committed_path_summary;
   const auto& committed_locus = cf.committed_locus;
-  const auto& committed_rank = cf.committed_rank;
-  const auto& catalogue_rank1_score = rs.catalogue_rank1_score;
-  const auto& catalogue_rank2_score = rs.catalogue_rank2_score;
   const auto& read_len = facts.read_len;
   const auto& committed_reverse = cf.committed_reverse;
   const auto& commit_qcov = cf.commit_qcov;
   const auto& rctx = facts.rctx;
   const auto& hypotheses = lc.hypotheses;
   const auto& lifecycle_elected = lc.lifecycle_elected;
-  const auto& lifecycle_dp2_owner = lc.lifecycle_dp2_owner;
   chain_evidence.f1 = committed_path->anchor_path_score;
   chain_evidence.cnt =
       static_cast<int>(committed_path->anchor_path_anchor_count);
@@ -1604,41 +1585,31 @@ void committed_chain_evidence(const ReadFacts& facts, const ReadState& rs,
   chain_evidence.winner_q_begin = committed_path_summary->first_query_begin;
   chain_evidence.winner_q_end = committed_path_summary->last_query_end;
   chain_evidence.rank1_score = committed_locus->rank_score;
-  // The largest vote at any locus but the committed one: rank 2's without adoption,
-  // rank 1's on any adoption (the catalogue is ordered).
-  chain_evidence.rank2_score =
-      committed_rank >= 2 ? catalogue_rank1_score : catalogue_rank2_score;
   chain_evidence.read_len = read_len;
   // As for map-only, in the committed frame: an adopted rival carries its own
   // post-repair strand.
   chain_evidence.winner_reverse = committed_reverse;
   chain_evidence.selected_query_covered_bases = commit_qcov;
-  // Every catalogue rival is chained here, so a vote-only rival contributes x strength
-  // 0 (see unchained_zero).
-  chain_evidence.unchained_zero = true;
-  if (committed_dp_max && *committed_dp_max > 0)
-    chain_evidence.dp1 = static_cast<double>(*committed_dp_max);
-  if (chain_evidence.dp1 > 0.0 && rival_dp_max && *rival_dp_max > 0)
-    chain_evidence.dp2 = static_cast<double>(*rival_dp_max);
-  if (!realized.segments.empty()) {
-    const AlignResult& primary = realized.segments.front();
-    chain_evidence.identity =
-        primary.alignment_accounting_valid && primary.block_len > 0
-            ? static_cast<double>(primary.matches) /
-                  static_cast<double>(primary.block_len)
-            : 1.0;
-  }
+  // Without a DP maximum the realization was refused and no record is written.
+  if (!committed_dp_max || *committed_dp_max <= 0)
+    return;
+  chain_evidence.dp1 = static_cast<double>(*committed_dp_max);
+  const AlignResult& primary = realized.segments.front();
+  if (primary.block_len > 0)
+    chain_evidence.identity = static_cast<double>(primary.matches) /
+                              static_cast<double>(primary.block_len);
   chain_evidence.match_sc = rctx.opts.splice_controller.match;
-  // minimap2 map.c: sub_diff = 2a + b, per preset (4 splice / 6 splice:hq),
-  // following any -A/-B override.
-  chain_evidence.sub_diff = 2 * rctx.opts.splice_controller.match +
-                            rctx.opts.splice_controller.mismatch;
-  // The preset MAPQ calibration values ride the evidence.
   chain_evidence.qcov_tau = rctx.opts.mapq_qcov_tau;
-  chain_evidence.disjoint_vote_damp = rctx.opts.mapq_disjoint_vote_damp;
+  const OwnAlignment record = own_alignment(realized, cf.committed_chr, 0);
+  chain_evidence.spliced = record.spliced;
+  chain_evidence.divergence = own_divergence(record);
+  if (static_cast<int>(rs.loci.size()) >= facts.max_loci)
+    chain_evidence.cut_score = rs.loci.back().rank_score;
+  const RnaQuerySpan committed_span = rna_forward_query_span(
+      chain_evidence.winner_q_begin, chain_evidence.winner_q_end,
+      committed_reverse, read_len);
   // The rivals are assembled from the hypothesis vector rather than chained again, in
-  // catalogue order, with a demoted incumbent among them. owns_dp2 lands on the
-  // lifecycle's dp2 owner, never on a co-primary.
+  // catalogue order, with a demoted incumbent among them.
   for (std::size_t i = 0; i < hypotheses.size(); ++i) {
     if (i == lifecycle_elected)
       continue;
@@ -1654,15 +1625,18 @@ void committed_chain_evidence(const ReadFacts& facts, const ReadState& rs,
     rival.reverse = other.reverse;
     // The shadow verdict, re-read against the elected winner.
     rival.shadow = other.shadow;
-    rival.owns_dp2 = chain_evidence.dp2 > 0.0 &&
-                     lifecycle_dp2_owner.has_value() &&
-                     *lifecycle_dp2_owner == i;
-    // A realized rival is already bounded by rho = dp2/dp1 and stays out of x_floor;
-    // a chained-only or censored rival enters it, and so does a co-primary, realized
-    // for the pieces rather than as a price.
+    // A co-primary is realized for the pieces rather than as a price.
     rival.realized_dp = other.realized && other.dp_maximum.has_value() &&
                         *other.dp_maximum > 0 &&
                         other.klass != rna::RnaRivalClass::CoPrimary;
+    if (rival.realized_dp && !rival.shadow &&
+        rna_query_spans_compete(
+            committed_span, rna_forward_query_span(other.q_begin, other.q_end,
+                                                   other.reverse, read_len)))
+      weigh_alignment(facts, record,
+                      own_alignment(i == 0 ? lc.demoted_incumbent : other.result,
+                                    other.reference_id, 0),
+                      rival);
     chain_evidence.rivals.push_back(rival);
   }
 }
@@ -1679,7 +1653,6 @@ namespace fa::cpu::lr::rna {
 // places the pieces print go on the wire.
 void price_pieces(const ReadFacts& facts, Lifecycle& lc,
                   const RnaSpliceRealizationResult& realized,
-                  const RnaChainMapqEvidence& chain_evidence,
                   std::vector<RnaSpliceRealizationResult>& chimeric_results,
                   std::vector<RnaChimericFamily>& chimeric_families) {
   auto& lifecycle_elected = lc.lifecycle_elected;
@@ -1715,29 +1688,22 @@ void price_pieces(const ReadFacts& facts, Lifecycle& lc,
     piece_evidence.winner_q_begin = candidate.q_begin;
     piece_evidence.winner_q_end = candidate.q_end;
     piece_evidence.rank1_score = candidate.rank_score;
-    // The demoted vote: the largest vote among its children.
-    for (const std::size_t c : piece.children)
-      piece_evidence.rank2_score =
-          std::max(piece_evidence.rank2_score, hypotheses[c].rank_score);
     piece_evidence.read_len = read_len;
     piece_evidence.winner_reverse = candidate.reverse;
     piece_evidence.selected_query_covered_bases =
         candidate.query_covered_bases;
     piece_evidence.qcov_bases = region.qe - region.qs;
-    piece_evidence.unchained_zero = true;
     if (region.dp_max > 0)
       piece_evidence.dp1 = static_cast<double>(region.dp_max);
-    if (piece_evidence.dp1 > 0.0 && region.dp_max2 > 0)
-      piece_evidence.dp2 = static_cast<double>(region.dp_max2);
-    piece_evidence.identity =
-        segment.alignment_accounting_valid && segment.block_len > 0
-            ? static_cast<double>(segment.matches) /
-                  static_cast<double>(segment.block_len)
-            : 1.0;
-    piece_evidence.match_sc = chain_evidence.match_sc;
-    piece_evidence.sub_diff = chain_evidence.sub_diff;
-    piece_evidence.qcov_tau = chain_evidence.qcov_tau;
-    piece_evidence.disjoint_vote_damp = chain_evidence.disjoint_vote_damp;
+    if (segment.block_len > 0)
+      piece_evidence.identity = static_cast<double>(segment.matches) /
+                                static_cast<double>(segment.block_len);
+    piece_evidence.match_sc = facts.rctx.opts.splice_controller.match;
+    piece_evidence.qcov_tau = facts.rctx.opts.mapq_qcov_tau;
+    // No cut_score: the catalogue's last entry votes for the whole read, not the piece.
+    const OwnAlignment record = own_alignment(result, candidate.reference_id, s);
+    piece_evidence.spliced = record.spliced;
+    piece_evidence.divergence = own_divergence(record);
     piece_evidence.rivals.reserve(piece.children.size());
     for (const std::size_t c : piece.children) {
       const rna::RnaRealizedHypothesis& other = hypotheses[c];
@@ -1750,14 +1716,30 @@ void price_pieces(const ReadFacts& facts, Lifecycle& lc,
       rival.q_end = other.q_end;
       rival.rank_score = other.rank_score;
       rival.reverse = other.reverse;
-      rival.owns_dp2 = piece_evidence.dp2 > 0.0 && piece.dp2_owner == c;
       rival.realized_dp = other.realized && other.dp_maximum.has_value() &&
                           *other.dp_maximum > 0;
       rival.parented = true;
+      if (rival.realized_dp) {
+        // The child's segment that covers most of the piece.
+        const rna::RnaSpliceRealizationResult& child = realization_of(c);
+        std::size_t best = 0;
+        int most = 0;
+        for (std::size_t t = 0; t < child.segments.size(); ++t) {
+          const int shared =
+              std::min(segment.query_end, child.segments[t].query_end) -
+              std::max(segment.query_start, child.segments[t].query_start);
+          if (shared > most) {
+            most = shared;
+            best = t;
+          }
+        }
+        if (most > 0)
+          weigh_alignment(facts, record,
+                          own_alignment(child, other.reference_id, best), rival);
+      }
       piece_evidence.rivals.push_back(rival);
     }
     piece_evidence.parent_rule = true;
-    piece_evidence.parent_n_sub = region.n_sub;
     rna::RnaChainMapqBreakdown piece_breakdown;
     const int piece_mapq =
         rna::rna_chain_mapq(piece_evidence, &piece_breakdown);
@@ -1874,9 +1856,7 @@ void attach_runner_ups(const ReadFacts& facts, ReadState& rs, Lifecycle& lc) {
   if (lifecycle_elected != 0 && !on_wire(0) && weighed(0))
     collect(demoted_incumbent, hypotheses[0]);
   if (!runner_ups.empty()) {
-    // Richest realized maximum first, ties to the lower catalogue index
-    // (rna_select_dp2_owner's rule), so the first alternative is the dp2 the MAPQ was
-    // priced against.
+    // Richest realized maximum first, ties to the lower catalogue index.
     std::stable_sort(runner_ups.begin(), runner_ups.end(),
                      [](const RunnerUp& a, const RunnerUp& b) {
                        if (a.dp_maximum != b.dp_maximum)
