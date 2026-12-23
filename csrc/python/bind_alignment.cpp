@@ -147,7 +147,8 @@ void bind_alignment(nb::module_& module) {
           "is_primary", [](const Hit& hit) { return hit.record.is_primary(); },
           "True unless this record is a rival hypothesis (tp:A:S).")
       .def_prop_ro(
-          "trans_strand", &trans_strand_of,
+          "trans_strand",
+          [](const Hit& hit) { return trans_strand_of(hit.record); },
           "Transcript strand: +1 / -1 / 0 for unknown (ts:A, RNA only).")
       .def_prop_ro(
           "cigar",
