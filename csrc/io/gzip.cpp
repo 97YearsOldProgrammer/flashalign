@@ -1459,6 +1459,8 @@ struct MemberParallelGzByteSource::Impl {
           r.crc, s.crc, static_cast<z_off_t>(s.out_len - upto)));
     }
     std::lock_guard<std::mutex> guard(mu);
+    // The stream swapped in may stand further on, and a resume starts here.
+    s.in_offset = in.offset();
     s.fixing = false;
     s.sentinel = false;
     s.last_ff = -1;
