@@ -44,7 +44,7 @@ struct Alignment {
   int block_len = 0;            ///< alignment block length (PAF column 11)
   bool alignment_accounting_valid = false;  ///< the counts above come from a base-level CIGAR
   /// cs and MD strings without their "cs:Z:" / "MD:Z:" prefixes; empty unless requested
-  /// (Config::cs, Config::emit_md or a MapRequest) and the record has a CIGAR.
+  /// (Config::cs, Config::MD or a MapRequest) and the record has a CIGAR.
   std::string cs;
   std::string md;
   char transcript_strand = '\0';  ///< RNA: '+' or '-', '\0' when unknown

@@ -48,11 +48,6 @@ using ::fa::cpu::lr::DnaReadGeometry;
 using RnaLongOptions = ::fa::cpu::lr::rna::RnaLongOptions;
 
 // Preset queries.
-struct PresetSeeding {
-  int k = 0;
-  int syncmer_s = 0;
-};
-PresetSeeding resolve_preset_seeding(std::string_view preset);
 // A DNA preset's -v NUM1 and --min-support defaults.
 struct PresetVoteDefaults {
   int vote_seeds = 0;
@@ -64,7 +59,6 @@ bool is_overlap_preset(std::string_view preset);
 bool lane_runs_stage(LaneStage stage, std::string_view preset);
 bool is_rna_preset(std::string_view preset);
 bool preset_is_valid(std::string_view preset);
-std::string accepted_preset_names();
 
 // What a reference argument holds, judged from its content (reference_kind).
 enum class ReferenceKind { Index, Sequences };
@@ -75,6 +69,10 @@ enum class ReferenceKind { Index, Sequences };
 // Sequences, since they cannot be inspected without consuming them. Throws
 // std::runtime_error naming `path` for a file that cannot be read, is empty, or is neither.
 ReferenceKind reference_kind(const std::string &path);
+
+// Throws std::runtime_error naming `path` for a file of reads that is neither FASTA nor FASTQ,
+// where the reader would find no record. An empty file holds no reads and passes.
+void check_reads_file(const std::string &path);
 
 // What an index file's header says (LongReadAligner::probe_index_header).
 struct IndexProbe {
@@ -146,6 +144,7 @@ public:
   void update_cigar_replay(::fa::cpu::options::CsMode cs, bool emit_md);
 
   int get_index_syncmer_s() const;
+  std::uint64_t known_introns() const;
   // LongReadEngine::dna_read_geometry, dna_chain_geometry.
   DnaReadGeometry dna_read_geometry(int read_length) const;
   DnaChainGeometry dna_chain_geometry() const;

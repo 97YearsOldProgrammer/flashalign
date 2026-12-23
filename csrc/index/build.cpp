@@ -34,7 +34,7 @@ std::string faix_build_error_message(const FaixBuildStatus& status) {
     const std::string value = std::to_string(status.value);
     switch (status.error) {
       case FaixBuildError::None:
-        return "the reference has no seed k-mers";
+        return "the reference has no seed k-mer: every sequence is shorter than k, or all N";
       case FaixBuildError::UnsupportedK:
         return "k=" + value + " is not supported; k must be between 1 and " +
                std::to_string(kFaixMaxK);

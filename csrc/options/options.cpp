@@ -1,4 +1,4 @@
-// The presets' defaults, and the resolver the CLI and the Python binding share: defaults, preset, index-derived k and s, explicit overrides, derived rules, validation.
+// The presets' defaults, and the resolver every front shares: defaults, preset, the index's k and s, the typed settings, derived rules and checks.
 #include "options.h"
 
 #include "../index/format.h"
@@ -11,6 +11,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 /**** dna_profile ****/
 
@@ -311,11 +314,6 @@ static void set_dna_long_platform_fields(
     mapping.fill_dp_inversion_zdrop = profile.fill_dp_inversion_zdrop;
 }
 
-static bool is_hifi_preset(std::string_view preset) {
-    const auto* profile = find_dna_preset_profile(preset);
-    return profile && profile->kind == DnaPresetKind::HiFi;
-}
-
 bool is_assembly_preset(std::string_view preset) {
     const auto* profile = find_dna_preset_profile(preset);
     return profile && profile->kind == DnaPresetKind::Asm;
@@ -372,22 +370,69 @@ PresetSeeding resolve_preset_seeding(std::string_view preset) {
     return PresetSeeding{15, 10};
 }
 
-std::string accepted_preset_names() {
-  std::string names;
-  const auto append = [&names](std::string_view name) {
-    if (!names.empty()) names += ", ";
-    names += name;
+std::string seeding_note(std::string_view preset, int k, int s) {
+  const PresetSeeding own = resolve_preset_seeding(preset);
+  std::string kept;
+  std::string wanted;
+  const auto compare = [&](const std::string& name, int in_index, int in_preset) {
+    if (in_index == in_preset) return;
+    const std::string mark = (kept.empty() ? "{" : " and {") + name + "=";
+    kept += mark + std::to_string(in_index) + "}";
+    wanted += mark + std::to_string(in_preset) + "}";
   };
+  compare("k", k, own.k);
+  compare("s", s, own.syncmer_s);
+  if (kept.empty()) return {};
+  return "the index keeps the " + kept + " it was built with, not the " + wanted +
+         " of preset '" + std::string(preset) +
+         "'; for the preset's, build the index with that preset";
+}
+
+std::string no_junction_note(const std::string& path) {
+  return "{junc_bed} changes nothing: " + path + " holds no junction";
+}
+
+std::vector<std::string_view> preset_names() {
+  std::vector<std::string_view> names;
   const auto experimental = [](const DnaPresetProfile& profile) {
     return profile.kind == DnaPresetKind::Asm || profile.overlap.on;
   };
   for (const auto& profile : kDnaPresetProfiles)
-    if (!experimental(profile)) append(profile.name);
-  append("splice");
-  append("splice:hq");
+    if (!experimental(profile)) names.push_back(profile.name);
+  names.push_back("splice");
+  names.push_back("splice:hq");
   for (const auto& profile : kDnaPresetProfiles)
-    if (experimental(profile)) append(profile.name);
+    if (experimental(profile)) names.push_back(profile.name);
   return names;
+}
+
+// minimap2's names for the presets that have another here.
+constexpr std::pair<std::string_view, std::string_view> kMinimap2Presets[] = {
+    {"map-ont", "lr"},    {"map-hifi", "lr:hq"}, {"map-ccs", "lr:hq"},
+    {"cdna", "splice"},   {"ava-pb", ""}};
+
+std::string unknown_preset_text(std::string_view preset,
+                                const std::vector<std::string_view>& known) {
+  std::string text = "unknown preset '" + std::string(preset) + "'";
+  std::string_view meant;
+  bool minimap2s = false;
+  for (const auto& [theirs, ours] : kMinimap2Presets) {
+    if (theirs != preset) continue;
+    minimap2s = true;
+    meant = ours;
+  }
+  if (minimap2s && meant.empty())
+    text += "; minimap2's " + std::string(preset) +
+            " is for PacBio CLR reads, which have no preset here";
+  else if (minimap2s)
+    text += "; minimap2's " + std::string(preset) + " is {preset=" +
+            std::string(meant) + "} here";
+  else if (const std::string_view near = closest(preset, known); !near.empty())
+    text += "; did you mean {preset=" + std::string(near) + "}?";
+  text += minimap2s || text.back() != '?' ? "; the presets are " : " The presets are ";
+  for (std::size_t i = 0; i < known.size(); ++i)
+    text += (i == 0 ? "" : ", ") + std::string(known[i]);
+  return text;
 }
 
 // Splice presets start from the matching DNA preset's placement defaults,
@@ -473,627 +518,282 @@ using ::fa::cpu::lr::LongOccPolicy;
 
 namespace {
 
-// -p and -N, and the splice presets' --junc-bed, --junc-bonus and
-// --rival-min-diff; each refused on the lane it does not apply to.
-void apply_secondary_and_junction_overrides(bool rna_mode,
-    ::fa::cpu::lr::DnaLongOptions& mapping,
-    ::fa::cpu::lr::rna::RnaLongOptions* rna, const UserOverrides& user) {
-  if (!rna_mode && user.rna_junction_bed && !user.rna_junction_bed->empty())
-    throw std::invalid_argument(
-        "--junc-bed is valid only with an RNA preset");
-  if (!rna_mode && user.rna_junction_bonus)
-    throw std::invalid_argument(
-        "--junc-bonus is valid only with an RNA preset");
-  if (!rna_mode && user.rna_rival_min_diff)
-    throw std::invalid_argument(
-        "--rival-min-diff is valid only with an RNA preset");
-  if (!rna_mode && user.rna_max_intron)
-    throw std::invalid_argument(
-        "-G is valid only with an RNA preset");
-  if (!rna_mode && user.rna_strand)
-    throw std::invalid_argument(
-        "-u is valid only with an RNA preset");
-  // -p, minimap2's pri_ratio. Validated here as well as in the CLI, for the
-  // Python binding.
-  if (user.pri_ratio) {
-    if (!(*user.pri_ratio >= 0.0) || *user.pri_ratio > 1.0)
-      throw std::invalid_argument("-p must be within [0,1]");
-    if (rna_mode)
-      rna->rival_pri_ratio = *user.pri_ratio;
-    else
-      mapping.pri_ratio = *user.pri_ratio;
-  }
-  if (!rna_mode && user.rna_max_loci)
-    throw std::invalid_argument(
-        "rna_max_loci is valid only with an RNA preset");
-  if (rna_mode && user.dna_secondary_max)
-    throw std::invalid_argument(
-        "dna_secondary_max is valid only with a DNA preset");
-  if (user.dna_secondary_max) {
-    if (*user.dna_secondary_max < 1)
-      throw std::invalid_argument("-N must be >= 1");
-    mapping.secondary_max = *user.dna_secondary_max;
-  }
-  if (rna_mode) {
-    if (user.rna_junction_bed)
-      rna->junction_bed = *user.rna_junction_bed;
-    if (user.rna_junction_bonus) {
-      if (*user.rna_junction_bonus < 0 || *user.rna_junction_bonus > 127)
-        throw std::invalid_argument(
-            "--junc-bonus must be within [0,127]");
-      rna->splice_junction_bonus = *user.rna_junction_bonus;
-    }
-    if (user.rna_rival_min_diff) {
-      if (*user.rna_rival_min_diff < 0)
-        throw std::invalid_argument(
-            "--rival-min-diff must be >= 0");
-      rna->rival_min_diff = *user.rna_rival_min_diff;
-    }
-    // -N n keeps n+1 loci and realizes up to n of them.
-    if (user.rna_max_loci) {
-      if (*user.rna_max_loci < 1)
-        throw std::invalid_argument("-N must be >= 1");
-      rna->max_locus_chains = *user.rna_max_loci;
-      rna->rival_realize_max = *user.rna_max_loci - 1;
-    }
-  }
+using DnaOptions = ::fa::cpu::lr::DnaLongOptions;
+using RnaOptions = ::fa::cpu::lr::rna::RnaLongOptions;
+
+// A setting and its value in force, for a message.
+std::string shown(std::string_view name, int value) {
+  return "{" + std::string(name) + "=" + std::to_string(value) + "}";
+}
+std::string shown(std::string_view name, int first, int second) {
+  return "{" + std::string(name) + "=" + std::to_string(first) + "," +
+         std::to_string(second) + "}";
 }
 
-// The DNA presets' placement: --max-cands.
-void apply_placement_overrides(bool rna_mode,
-    ::fa::cpu::lr::DnaLongOptions& mapping, const UserOverrides& user) {
+// Where a value in a message comes from when nobody typed it.
+std::string source(bool typed) { return typed ? "" : "the preset's"; }
+
+// Refuses two values that do not go together, each with its source.
+[[noreturn]] void refuse_pair(const std::string& left, const std::string& left_source,
+                              const std::string& relation, const std::string& right,
+                              const std::string& right_source, const std::string& tail = "") {
+  throw SettingError(left + (left_source.empty() ? " " : ", " + left_source + ", ") + relation +
+                     " " + right + (right_source.empty() ? "" : ", " + right_source) + tail);
+}
+
+// k and s: the index's own, which a typed value must equal; without an index
+// the typed value, else the preset's.
+void apply_seeding(const ResolveRequest& request, const PresetSeeding& seeding,
+                   IndexIdentity& index) {
+  const UserOverrides& user = request.user;
+  if (!request.index.has_index) {
+    index.k = user.k.value_or(seeding.k);
+    index.syncmer_s = user.s.value_or(seeding.syncmer_s);
+    // s == k is legal, like minimap2's -w 1.
+    if (user.s && *user.s > index.k)
+      throw SettingError("{s} must be from 1 to k, which is " +
+                         std::to_string(index.k) + ", got " +
+                         std::to_string(*user.s));
+    return;
+  }
+  index.k = request.index.k;
+  index.syncmer_s = request.index.syncmer_s;
+  const auto must_match = [](const char* name, const std::optional<int>& typed,
+                             int built) {
+    if (!typed || *typed == built) return;
+    throw SettingError(shown(name, *typed) + " does not match the index, which was built with " +
+                       shown(name, built) + " and keeps it; leave {" + name +
+                       "} out, or build an index with " + shown(name, *typed));
+  };
+  must_match("k", user.k, index.k);
+  must_match("s", user.s, index.syncmer_s);
+}
+
+// Threads, the CIGAR, which --cs and --MD imply as in minimap2, and the
+// difference strings; every realizer writes those.
+void apply_output(const ResolveRequest& request, bool overlap, CommonOptions& common) {
+  const UserOverrides& user = request.user;
+  if (user.threads) common.num_threads = *user.threads;
+  if (user.cigar) common.enable_full_read_cigar = *user.cigar;
+  if (user.cs) common.cs = *user.cs;
+  if (user.MD) common.emit_md = *user.MD;
+  if (user.eqx) common.emit_eqx = *user.eqx;
+  if (common.cs != CsMode::None || common.emit_md)
+    common.enable_full_read_cigar = true;
+  // The CLI refuses this first, as a usage error.
+  if (overlap && common.enable_full_read_cigar)
+    throw SettingError("{preset=" + request.preset +
+                       "} prints placements only; it is refused with a requested CIGAR");
+}
+
+// The vote, its occurrence cap and the seed filters.
+void apply_vote(const UserOverrides& user, bool overlap, CommonOptions& common,
+                DnaOptions& mapping, RnaOptions* rna) {
+  if (user.min_support) common.min_support = *user.min_support;
+  if (user.vote_seeds) common.max_query_seeds_per_strand = *user.vote_seeds;
+  if (user.vote_tiles) mapping.query_tiles = *user.vote_tiles;
+  if (user.vote_spacing) rna->vote_seed_spacing = *user.vote_spacing;
+  if (user.vote_ratio) mapping.vote_admission_ratio = *user.vote_ratio;
+  if (user.min_chain_score) mapping.min_chain_score = *user.min_chain_score;
   if (user.max_cands) {
-    if (rna_mode)
-      throw std::invalid_argument(
-          "--max-cands is valid only with a DNA preset");
     // The all-chains lane chains each contig and strand once and takes a
     // wider bound.
-    const int ceiling = mapping.all_chains
-                            ? ::fa::cpu::voting::kAllChainsLaneBound
-                            : ::fa::cpu::voting::kMaxCatalogueLaneBound;
-    if (*user.max_cands < 1 || *user.max_cands > ceiling)
-      throw std::invalid_argument("--max-cands must be within [1," +
-                                  std::to_string(ceiling) + "]");
+    if (!mapping.all_chains && *user.max_cands > ::fa::cpu::voting::kMaxCatalogueLaneBound)
+      throw SettingError("{max_cands} must be from 1 to 64, or to 16383 on the overlap "
+                         "presets, got " + std::to_string(*user.max_cands));
     mapping.max_cands = *user.max_cands;
   }
-}
-
-// k and s: a prebuilt index's own, which an explicit value may not
-// contradict; otherwise the explicit value, then the preset's.
-void resolve_index_identity(const ResolveRequest& request, IndexIdentity& index,
-    const PresetSeeding& seeding, const UserOverrides& user) {
-  // 1 <= s <= k; s == k is legal, like minimap2's -w 1.
-  if (user.k && *user.k < 1)
-    throw std::invalid_argument("-k must be at least 1");
-  const int resolved_k = request.index.has_index
-                             ? request.index.k
-                             : (user.k ? *user.k : seeding.k);
-  if (user.syncmer_s && (*user.syncmer_s < 1 || *user.syncmer_s > resolved_k))
-    throw std::invalid_argument(
-        "-s must be within [1,k] (k=" +
-        std::to_string(resolved_k) + ")");
-  // An in-memory index has the same k limit as a .faix. A prebuilt index
-  // checked its k at load time.
-  if (!request.index.has_index && resolved_k > ::fa::cpu::kFaixMaxK)
-    throw std::invalid_argument(
-        "k=" + std::to_string(resolved_k) +
-        " is too large; the maximum is " + std::to_string(::fa::cpu::kFaixMaxK));
-  if (request.index.has_index) {
-    if (user.k && *user.k != request.index.k) {
-      throw std::invalid_argument(
-          "explicit -k=" + std::to_string(*user.k) +
-          " contradicts the prebuilt index (k=" +
-          std::to_string(request.index.k) +
-          "); seeding is fixed at build time -- rebuild the index to change k");
-    }
-    if (user.syncmer_s && *user.syncmer_s != request.index.syncmer_s) {
-      throw std::invalid_argument(
-          "explicit -s=" + std::to_string(*user.syncmer_s) +
-          " contradicts the prebuilt index (s=" +
-          std::to_string(request.index.syncmer_s) +
-          "); seeding is fixed at build time -- rebuild the index to change s");
-    }
-    index.k = request.index.k;
-    index.syncmer_s = request.index.syncmer_s;
-  } else {
-    index.k = resolved_k;
-    index.syncmer_s = user.syncmer_s ? *user.syncmer_s : seeding.syncmer_s;
+  // 0 is no cap; a value fixes the cap, which the index then does not move.
+  if (user.max_vote_occ) {
+    mapping.long_occ_policy =
+        *user.max_vote_occ > 0 ? LongOccPolicy::Fixed : LongOccPolicy::Off;
+    if (*user.max_vote_occ > 0) mapping.long_primary_occ_cap = *user.max_vote_occ;
   }
-  index.syncmer_downsample =
-      user.syncmer_downsample && *user.syncmer_downsample > 0
-          ? *user.syncmer_downsample
-          : 1;
-}
-
-// Threads and the requested CIGAR with --cs, --MD and --eqx.
-void apply_output_overrides(const ResolveRequest& request, bool overlap_mode,
-    CommonOptions& common, const UserOverrides& user) {
-  if (user.num_threads)
-    common.num_threads = *user.num_threads;
-  if (user.enable_full_read_cigar) {
-    common.enable_full_read_cigar = *user.enable_full_read_cigar;
+  // Replaces the vote's cap on the chain's pool only; 0 is ungated.
+  if (user.max_chain_occ) mapping.dna_pool_gate_occ = *user.max_chain_occ;
+  if (user.occ_dist) mapping.occ_dist = *user.occ_dist;
+  if (user.q_occ_frac) {
+    // The all-chains lane keeps every seed.
+    if (overlap)
+      throw SettingError("{q_occ_frac} is not read by the overlap presets, which keep every seed");
+    mapping.query_occ_frac = *user.q_occ_frac;
   }
-  // --cs, --MD and --eqx come from core/core.cpp's replay, which both the
-  // DNA and the splice realizers use, so every preset accepts them.
-  if (user.cs)
-    common.cs = *user.cs;
-  if (user.emit_md)
-    common.emit_md = *user.emit_md;
-  if (user.emit_eqx)
-    common.emit_eqx = *user.emit_eqx;
-  // --cs and --MD imply a CIGAR, as minimap2's --cs does; --eqx does not.
-  if (common.cs != CsMode::None || common.emit_md) {
-    common.enable_full_read_cigar = true;
-  }
-  // The CLI refuses this first, as a usage error.
-  if (overlap_mode && common.enable_full_read_cigar)
-    throw std::invalid_argument(
-        "-x " + request.preset +
-        " prints placements only; it is refused with a requested CIGAR");
-}
-
-// The vote and its admission: --max-chain-occ, --q-occ-frac, --vote-ratio,
-// --dual, the vote seeds, --min-support, -m, the occurrence policy and caps.
-void apply_vote_overrides(bool rna_mode, bool overlap_mode,
-    CommonOptions& common, ::fa::cpu::lr::DnaLongOptions& mapping,
-    ::fa::cpu::lr::rna::RnaLongOptions* rna, const UserOverrides& user) {
-  // --max-chain-occ: DNA only. The CLI relies on this check.
-  if (rna_mode && user.dna_pool_gate_occ)
-    throw std::invalid_argument(
-        "--max-chain-occ is valid only with a DNA preset");
-  // Replaces the vote's cap on the pool gate only; 0 is ungated. A negative
-  // value would alias kDnaPoolGateVoteCap.
-  if (!rna_mode && user.dna_pool_gate_occ) {
-    if (*user.dna_pool_gate_occ < 0)
-      throw std::invalid_argument(
-          "--max-chain-occ must be >= 0");
-    mapping.dna_pool_gate_occ = *user.dna_pool_gate_occ;
-  }
-  // --q-occ-frac: read placement, DNA and RNA; the all-chains lane keeps
-  // every seed. The CLI relies on this check.
-  if (overlap_mode && user.query_occ_frac)
-    throw std::invalid_argument(
-        "--q-occ-frac is valid only with lr, lr:hq, asm5, asm10, asm20, "
-        "splice or splice:hq");
-  if (user.query_occ_frac) {
-    if (!(*user.query_occ_frac >= 0.0) || *user.query_occ_frac > 1.0)
-      throw std::invalid_argument("--q-occ-frac must be within [0,1]");
-    mapping.query_occ_frac = *user.query_occ_frac;
-  }
-  // -e: the seed selection's streak spacing, on every preset; 0 is off.
-  if (user.occ_dist) {
-    if (*user.occ_dist < 0)
-      throw std::invalid_argument("-e must be >= 0");
-    mapping.occ_dist = *user.occ_dist;
-  }
-  // --vote-ratio overrides the preset's ratio; an explicit 0 admits by count.
-  if (rna_mode && user.dna_vote_admission_ratio)
-    throw std::invalid_argument(
-        "--vote-ratio is valid only with a DNA preset");
-  if (!rna_mode && user.dna_vote_admission_ratio) {
-    if (!(*user.dna_vote_admission_ratio >= 0.0) ||
-        *user.dna_vote_admission_ratio > 1.0)
-      throw std::invalid_argument(
-          "--vote-ratio must be within [0,1]");
-    mapping.vote_admission_ratio = *user.dna_vote_admission_ratio;
-  }
-  // --dual: the overlap presets only.
   if (user.dual) {
-    if (!overlap_mode)
-      throw std::invalid_argument(
-          "--dual is valid only with ava-ont or ava-hifi");
+    if (!overlap) throw SettingError("--dual is valid only with ava-ont or ava-hifi");
     mapping.dual = *user.dual;
   }
-  // -v. The splice presets' vote seeds follow --vote-spacing.
-  if (rna_mode && (user.max_query_seeds_per_strand || user.query_tiles))
-    throw std::invalid_argument(
-        "-v is valid only with a DNA preset; the splice presets take "
-        "--vote-spacing");
-  if (user.max_query_seeds_per_strand) {
-    if (*user.max_query_seeds_per_strand < 0)
-      throw std::invalid_argument("-v: seeds per strand must be >= 0");
-    common.max_query_seeds_per_strand = *user.max_query_seeds_per_strand;
-  }
-  if (user.query_tiles) {
-    if (*user.query_tiles < 1 ||
-        *user.query_tiles > ::fa::cpu::voting::kMaxQueryTiles) {
-      throw std::invalid_argument(
-          "-v: query tiles per read must be within 1.." +
-          std::to_string(::fa::cpu::voting::kMaxQueryTiles));
-    }
-    mapping.query_tiles = *user.query_tiles;
-  }
-  if (!rna_mode && user.rna_vote_seed_spacing)
-    throw std::invalid_argument(
-        "--vote-spacing is valid only with an RNA preset");
-  if (user.rna_vote_seed_spacing) {
-    if (*user.rna_vote_seed_spacing < 0)
-      throw std::invalid_argument("--vote-spacing must be >= 0");
-    rna->vote_seed_spacing = *user.rna_vote_seed_spacing;
-  }
-  if (user.min_support) {
-    if (*user.min_support < 0)
-      throw std::invalid_argument("--min-support must be >= 0");
-    common.min_support = *user.min_support;
-  }
-  if (!rna_mode && user.max_query_seeds_per_strand &&
-      *user.max_query_seeds_per_strand > 0 &&
-      *user.max_query_seeds_per_strand < common.min_support) {
-    throw std::invalid_argument(
-        "-v (" + std::to_string(*user.max_query_seeds_per_strand) +
-        ") must be >= --min-support (" + std::to_string(common.min_support) +
-        ") or 0");
-  }
-  if (rna_mode && user.min_chain_score)
-    throw std::invalid_argument("-m is valid only with a DNA preset");
-  if (user.min_chain_score) {
-    if (*user.min_chain_score < 1)
-      throw std::invalid_argument("-m must be at least 1");
-    mapping.min_chain_score = *user.min_chain_score;
-  }
-  if (user.occ_policy) {
-    if (!::fa::cpu::lr::long_occ_policy_string_valid(*user.occ_policy)) {
-      throw std::invalid_argument(
-          "unknown DNA-long occurrence policy: " +
-          *user.occ_policy);
-    }
-    mapping.long_occ_policy = ::fa::cpu::lr::long_occ_policy_from_string(
-        *user.occ_policy, mapping.long_occ_policy);
-  }
-  if (user.primary_occ_cap) {
-    mapping.long_primary_occ_cap = std::max(0, *user.primary_occ_cap);
-    if (mapping.long_primary_occ_cap > 0 &&
-        mapping.long_occ_policy == LongOccPolicy::Off) {
-      mapping.long_occ_policy = LongOccPolicy::Fixed;
-    }
-  }
-  if (user.long_occ_cap) {
-    if (*user.long_occ_cap < 0) {
-      throw std::invalid_argument(
-          "long occurrence cap must be >= 0 (got " +
-          std::to_string(*user.long_occ_cap) + ")");
-    }
-    // Under the default policy this is the floor, which the index quantile
-    // can still raise; the fixed policy pins it.
-    mapping.long_occ_cap = *user.long_occ_cap;
-  }
-}
-
-// The vote's diagonal width (-W, --dw-max). A typed width leaves the preset's
-// adaptive model on; a divisor of 0 drops its length term.
-void apply_vote_width_overrides(bool rna_mode,
-    ::fa::cpu::lr::DnaLongOptions& mapping, const UserOverrides& user) {
-  if (user.vote_diag_bin_width) {
-    if (*user.vote_diag_bin_width <= 0) {
-      throw std::invalid_argument(
-          "vote diagonal-bin width must be > 0 (got " +
-          std::to_string(*user.vote_diag_bin_width) + ")");
-    }
-    mapping.vote_diag_bin_width = *user.vote_diag_bin_width;
-  }
-  // RNA presets have no adaptive model.
-  if (rna_mode && (user.vote_diag_slope_den || user.vote_diag_width_max))
-    throw std::invalid_argument(
-        "-W's read-length divisor and --dw-max are valid only with a DNA "
-        "preset");
-  if (user.vote_diag_slope_den) {
-    if (*user.vote_diag_slope_den < 0) {
-      throw std::invalid_argument(
-          "vote diagonal-width slope denominator must be "
-          ">= 0 (got " +
-          std::to_string(*user.vote_diag_slope_den) + ")");
-    }
-    mapping.vote_diag_slope_den = *user.vote_diag_slope_den;
-  }
-  if (user.vote_diag_width_max) {
-    if (*user.vote_diag_width_max <= 0) {
-      throw std::invalid_argument(
-          "vote diagonal-width cap must be > 0 (got " +
-          std::to_string(*user.vote_diag_width_max) + ")");
-    }
-    mapping.vote_diag_width_max = *user.vote_diag_width_max;
-  }
-}
-
-// -r and -G's bands, and -g.
-void apply_band_and_gap_overrides(bool rna_mode,
-    ::fa::cpu::lr::DnaLongOptions& mapping, const UserOverrides& user) {
-  // On a splice preset -G sets both -r values, as minimap2's
-  // mm_mapopt_max_intron_len, and -r then applies on top: the parser drops a
-  // -r typed before -G, and the API's dp_bw acts as typed after it.
-  if (rna_mode && user.rna_max_intron && *user.rna_max_intron > 0) {
-    mapping.cigar_dp_bw = *user.rna_max_intron;
-    mapping.cigar_dp_bw_long = *user.rna_max_intron;
-  }
-  if (user.dp_bw) {
-    if (*user.dp_bw <= 0)
-      throw std::invalid_argument("-r NUM1 must be > 0");
-    mapping.cigar_dp_bw = *user.dp_bw;
-  }
-  if (user.dp_bw_long) {
-    if (*user.dp_bw_long <= 0)
-      throw std::invalid_argument("-r NUM2 must be > 0");
-    mapping.cigar_dp_bw_long = *user.dp_bw_long;
-  }
-  // minimap2's mm_check_opt.
-  if (mapping.cigar_dp_bw > mapping.cigar_dp_bw_long)
-    throw std::invalid_argument(
-        "with '-rNUM1,NUM2', NUM1 (" + std::to_string(mapping.cigar_dp_bw) +
-        ") can't be larger than NUM2 (" +
-        std::to_string(mapping.cigar_dp_bw_long) + ")");
-  // -g, minimap2's max_gap: the DP's gap, on a splice preset the fine chain's
-  // query gap, and on an overlap preset the chain link's bound.
-  if (user.dp_max_gap) {
-    if (*user.dp_max_gap <= 0)
-      throw std::invalid_argument("-g must be > 0");
-    mapping.cigar_dp_max_gap = *user.dp_max_gap;
-  }
-}
-
-// The splice presets' introns and strand, then minimap2's checks on their
-// one scoring row.
-void apply_splice_overrides(::fa::cpu::lr::DnaLongOptions& mapping,
-    ::fa::cpu::lr::rna::RnaLongOptions* rna, const UserOverrides& user) {
-  if (user.rna_min_intron && *user.rna_min_intron <= 0) {
-    throw std::invalid_argument(
-        "the minimum intron length must be > 0 (got " +
-        std::to_string(*user.rna_min_intron) + ")");
-  }
-  if (user.rna_max_intron && *user.rna_max_intron <= 0) {
-    throw std::invalid_argument(
-        "-G must be > 0 (got " +
-        std::to_string(*user.rna_max_intron) + ")");
-  }
-  if (user.rna_min_intron && *user.rna_min_intron > 0)
-    rna->min_intron = *user.rna_min_intron;
-  if (user.rna_max_intron && *user.rna_max_intron > 0)
-    rna->max_intron = *user.rna_max_intron;
-  // -1 unset, 0 auto (both strands), 1 forward, 2 reverse, 3 none (no
-  // splice motif, no ts:A). The API passes the integer straight in.
-  if (user.rna_strand) {
-    if (*user.rna_strand < -1 || *user.rna_strand > 3)
-      throw std::invalid_argument(
-          "rna_strand_mode must be -1 (unset), 0 (auto), "
-          "1 (forward), 2 (reverse) or 3 (none) (got " +
-          std::to_string(*user.rna_strand) + ")");
-    rna->strand_mode = *user.rna_strand;
-  }
-  if (rna->max_intron < rna->min_intron) {
-    throw std::invalid_argument("-G (" +
-                                std::to_string(rna->max_intron) +
-                                ") must be >= the minimum intron length (" +
-                                std::to_string(rna->min_intron) + ")");
-  }
-  if (mapping.cigar_dp_match <= 0 || mapping.cigar_dp_match > 127) {
-    throw std::invalid_argument(
-        "RNA match score (-A) must be within [1,127]");
-  }
-  if (mapping.cigar_dp_mismatch <= 0 || mapping.cigar_dp_mismatch > 127) {
-    throw std::invalid_argument(
-        "RNA mismatch penalty (-B) must be within "
-        "[1,127]");
-  }
-  if (mapping.cigar_dp_ambi < 0 ||
-      mapping.cigar_dp_ambi >= mapping.cigar_dp_mismatch) {
-    throw std::invalid_argument(
-        "RNA --score-N must be within [0,-B)");
-  }
-  if (mapping.cigar_dp_gap_extend2 != 0) {
-    throw std::invalid_argument(
-        "the splice presets require the second "
-        "gap-extension penalty E2 to be 0");
-  }
-  const std::int64_t q1e1 =
-      static_cast<std::int64_t>(mapping.cigar_dp_gap_open1) +
-      mapping.cigar_dp_gap_extend1;
-  const std::int64_t q2e2 =
-      static_cast<std::int64_t>(mapping.cigar_dp_gap_open2) +
-      mapping.cigar_dp_gap_extend2;
-  const bool one_gap_model =
-      mapping.cigar_dp_gap_open1 == mapping.cigar_dp_gap_open2 &&
-      mapping.cigar_dp_gap_extend1 == mapping.cigar_dp_gap_extend2;
-  const bool valid_dual_gap =
-      mapping.cigar_dp_gap_extend1 > mapping.cigar_dp_gap_extend2 &&
-      q1e1 < q2e2;
-  if (!one_gap_model && !valid_dual_gap) {
-    throw std::invalid_argument(
-        "RNA dual-gap penalties must satisfy "
-        "E1>E2 and O1+E1<O2+E2");
-  }
-  if (q1e1 + q2e2 > 127) {
-    throw std::invalid_argument("RNA scoring requires "
-                                "(O1+E1)+(O2+E2) <= 127");
-  }
-  if (mapping.cigar_dp_tail_zdrop < 0 || rna->splice_inversion_zdrop < 0 ||
-      mapping.cigar_dp_tail_zdrop < rna->splice_inversion_zdrop) {
-    throw std::invalid_argument(
-        "RNA Z-drop must be nonnegative and should not be less than "
-        "inversion-Z-drop");
-  }
-  if (mapping.cigar_dp_tail_end_bonus < -1) {
-    throw std::invalid_argument(
-        "RNA --end-bonus must be >= -1");
-  }
-}
-
-// While the adaptive vote-width model has its length term, a cap below the
-// base width would silently drop the term, so it is refused.
-void check_vote_diag_model(const ::fa::cpu::lr::DnaLongOptions& mapping) {
+  // A typed width leaves the preset's adaptive model on; a divisor of 0
+  // drops its length term. While the term is on, a cap below the base width
+  // would silently drop it.
+  if (user.vote_width) mapping.vote_diag_bin_width = *user.vote_width;
+  if (user.vote_width_div) mapping.vote_diag_slope_den = *user.vote_width_div;
+  if (user.dw_max) mapping.vote_diag_width_max = *user.dw_max;
   if (mapping.vote_diag_bin_width_adaptive && mapping.vote_diag_slope_den > 0 &&
-      mapping.vote_diag_width_max < std::max(1, mapping.vote_diag_bin_width)) {
-    throw std::invalid_argument(
-        "vote diagonal-width cap (--dw-max) must be >= the base bin width "
-        "(-W) while the read-length term is on (got cap " +
-        std::to_string(mapping.vote_diag_width_max) + " < width " +
-        std::to_string(mapping.vote_diag_bin_width) + ")");
+      mapping.vote_diag_width_max < mapping.vote_diag_bin_width)
+    refuse_pair(shown("dw_max", mapping.vote_diag_width_max), source(user.dw_max.has_value()),
+                "must be at least", shown("vote_width", mapping.vote_diag_bin_width),
+                source(user.vote_width.has_value()), ", unless {vote_width_div} is 0");
+}
+
+// minimap2's max_gap, bw and bw_long. On a splice preset the longest intron
+// sets both bands, as in mm_mapopt_max_intron_len, and a typed band then
+// replaces it; the parser drops a -r typed before -G.
+void apply_bands(const UserOverrides& user, DnaOptions& mapping, RnaOptions* rna) {
+  if (user.max_intron_len) {
+    rna->max_intron = *user.max_intron_len;
+    mapping.cigar_dp_bw = *user.max_intron_len;
+    mapping.cigar_dp_bw_long = *user.max_intron_len;
   }
+  if (user.bw) mapping.cigar_dp_bw = *user.bw;
+  if (user.bw_long) mapping.cigar_dp_bw_long = *user.bw_long;
+  if (mapping.cigar_dp_bw > mapping.cigar_dp_bw_long) {
+    const auto band_source = [&](bool typed) {
+      return !typed && user.max_intron_len ? "which {max_intron_len} sets" : source(typed);
+    };
+    refuse_pair(shown("bw", mapping.cigar_dp_bw), band_source(user.bw.has_value()),
+                "must not be larger than", shown("bw_long", mapping.cigar_dp_bw_long),
+                band_source(user.bw_long.has_value()));
+  }
+  // The DP's gap; on a splice preset also the fine chain's query gap, on an
+  // overlap preset the chain link's bound.
+  if (user.max_gap) mapping.cigar_dp_max_gap = *user.max_gap;
+}
+
+// -p and -N, whose 0 keeps the preset's count (whoever prints the records
+// leaves the secondary ones out), and the splice presets' own settings.
+void apply_selection(const UserOverrides& user, DnaOptions& mapping, RnaOptions* rna) {
+  if (user.pri_ratio) (rna ? rna->rival_pri_ratio : mapping.pri_ratio) = *user.pri_ratio;
+  if (user.best_n && *user.best_n > 0) {
+    if (rna) {
+      rna->max_locus_chains = *user.best_n + 1;
+      rna->rival_realize_max = *user.best_n;
+    } else {
+      mapping.secondary_max = *user.best_n;
+    }
+  }
+  if (!rna) return;
+  if (user.rival_min_diff) rna->rival_min_diff = *user.rival_min_diff;
+  if (user.junc_bed) rna->junction_bed = *user.junc_bed;
+  if (user.junc_bonus) rna->splice_junction_bonus = *user.junc_bonus;
+  // rna::StrandMode: 0 both strands, 1 forward, 2 reverse, 3 no GT-AG.
+  if (user.splice_strand)
+    rna->strand_mode = static_cast<int>(std::string_view("bfrn").find(*user.splice_strand));
+}
+
+// The scoring row the settings set: on lr and lr:hq the gap fills', where the
+// read ends keep the preset's; on a splice or assembly preset the one row.
+void apply_scoring(const UserOverrides& user, bool assembly, bool cigar, DnaOptions& mapping,
+                   RnaOptions* rna) {
+  const bool fill = !rna && !assembly;
+  int& match = fill ? mapping.fill_dp_match : mapping.cigar_dp_match;
+  int& mismatch = fill ? mapping.fill_dp_mismatch : mapping.cigar_dp_mismatch;
+  int& ambi = fill ? mapping.fill_dp_ambi : mapping.cigar_dp_ambi;
+  int& open1 = fill ? mapping.fill_dp_gap_open1 : mapping.cigar_dp_gap_open1;
+  int& open2 = fill ? mapping.fill_dp_gap_open2 : mapping.cigar_dp_gap_open2;
+  int& extend1 = fill ? mapping.fill_dp_gap_extend1 : mapping.cigar_dp_gap_extend1;
+  int& extend2 = fill ? mapping.fill_dp_gap_extend2 : mapping.cigar_dp_gap_extend2;
+  int& zdrop = fill ? mapping.fill_dp_tail_zdrop : mapping.cigar_dp_tail_zdrop;
+  int& zdrop_inv = rna    ? rna->splice_inversion_zdrop
+                   : fill ? mapping.fill_dp_inversion_zdrop
+                          : mapping.cigar_dp_inversion_zdrop;
+  if (user.match) match = *user.match;
+  if (user.mismatch) mismatch = *user.mismatch;
+  if (user.score_N) ambi = *user.score_N;
+  if (user.gap_open) std::tie(open1, open2) = *user.gap_open;
+  if (user.gap_extend) std::tie(extend1, extend2) = *user.gap_extend;
+  if (user.zdrop) zdrop = *user.zdrop;
+  if (user.zdrop_inv) zdrop_inv = *user.zdrop_inv;
+  // A splice preset looks for no inversion; its value only has to fit under zdrop.
+  if (rna && !user.zdrop_inv) zdrop_inv = std::min(zdrop_inv, zdrop);
+  if (rna && user.zdrop_inv) mapping.cigar_dp_inversion_zdrop = zdrop_inv;
+  if (user.end_bonus) mapping.cigar_dp_tail_end_bonus = *user.end_bonus;
+  if (user.min_dp_score) mapping.cigar_dp_min_dp_max = *user.min_dp_score;
+
+  // minimap2's mm_check_opt.
+  if (ambi >= mismatch)
+    refuse_pair(shown("score_N", ambi), source(user.score_N.has_value()), "must be less than",
+                shown("mismatch", mismatch), source(user.mismatch.has_value()));
+  const std::string gaps = shown("gap_open", open1, open2) +
+                           (user.gap_open ? "" : ", the preset's,") + " and " +
+                           shown("gap_extend", extend1, extend2) +
+                           (user.gap_extend ? "" : ", the preset's,");
+  if (rna && extend2 != 0)
+    throw SettingError(shown("gap_extend", extend1, extend2) +
+                       ": the second value must be 0 on the splice presets, where a long gap "
+                       "is an intron and costs the same at any length");
+  const std::int64_t first = static_cast<std::int64_t>(open1) + extend1;
+  const std::int64_t second = static_cast<std::int64_t>(open2) + extend2;
+  if ((open1 != open2 || extend1 != extend2) && !(extend1 > extend2 && first < second))
+    throw SettingError(gaps +
+                       " do not fit together: the second gap cost must open dearer and extend "
+                       "cheaper than the first (O1+E1 < O2+E2 and E1 > E2)");
+  if (first + second > 127)
+    throw SettingError(gaps + " are too large: O1+E1+O2+E2 must be at most 127, and is " +
+                       std::to_string(first + second));
+  // Two gaps would be cheaper than a mismatch, and the kernels return without an alignment.
+  if (cigar && mismatch > 2 * first)
+    throw SettingError(shown("mismatch", mismatch) + (user.mismatch ? "" : ", the preset's,") +
+                       " is too large beside " + gaps.substr(0, gaps.find_last_not_of(',') + 1) +
+                       ": it must be at most 2*(O1+E1), which is " + std::to_string(2 * first) +
+                       ", or reads do not align");
+  if (zdrop < zdrop_inv)
+    refuse_pair(shown("zdrop_inv", zdrop_inv), source(user.zdrop_inv.has_value()),
+                "must not be larger than", shown("zdrop", zdrop),
+                source(user.zdrop.has_value()));
+
+  // An assembly preset fills its gaps under that one row.
+  if (assembly) {
+    mapping.fill_dp_match = match;
+    mapping.fill_dp_mismatch = mismatch;
+    mapping.fill_dp_ambi = ambi;
+    mapping.fill_dp_gap_open1 = open1;
+    mapping.fill_dp_gap_extend1 = extend1;
+    mapping.fill_dp_gap_open2 = open2;
+    mapping.fill_dp_gap_extend2 = extend2;
+    mapping.fill_dp_tail_zdrop = zdrop;
+    mapping.fill_dp_inversion_zdrop = zdrop_inv;
+  }
+  // -S is in the end row's units; the inversion gates of a fill compare
+  // fill-row scores.
+  mapping.fill_dp_min_dp_max = static_cast<int>(std::min<std::int64_t>(
+      std::numeric_limits<int>::max(),
+      static_cast<std::int64_t>(mapping.cigar_dp_min_dp_max) *
+          mapping.fill_dp_match / mapping.cigar_dp_match));
 }
 
 } // namespace
 
 ResolvedMapOptions resolve_options(const ResolveRequest& request) {
-  if (!preset_is_valid(request.preset)) {
-    throw std::invalid_argument("unknown preset '" +
-                                request.preset + "' (expected " +
-                                accepted_preset_names() + ")");
-  }
-  const bool rna_mode = is_rna_preset(request.preset);
-  const bool asm_mode = is_assembly_preset(request.preset);
-  const bool overlap_mode = is_overlap_preset(request.preset);
-  const bool hifi_class = rna_mode ? is_rna_hifi_preset(request.preset)
-                                   : is_hifi_preset(request.preset);
+  if (!preset_is_valid(request.preset))
+    throw SettingError(unknown_preset_text(request.preset, preset_names()));
+  const UserOverrides& user = request.user;
+  check_limits(user);
+  check_read_by(user, request.preset);
 
+  const bool overlap = is_overlap_preset(request.preset);
   ResolvedMapOptions output;
   output.resolved_.index.from_index = request.index.has_index;
-  if (rna_mode) {
-    output.resolved_.mapping = ::fa::cpu::lr::rna::RnaLongOptions{};
+  if (is_rna_preset(request.preset)) {
+    output.resolved_.mapping = RnaOptions{};
     set_splice_fields(*output.resolved_.rna(), output.resolved_.common,
-                      hifi_class);
+                      is_rna_hifi_preset(request.preset));
   } else {
-    output.resolved_.mapping = ::fa::cpu::lr::DnaLongOptions{};
+    output.resolved_.mapping = DnaOptions{};
     set_dna_long_platform_fields(output.resolved_.long_read(),
                                  output.resolved_.common,
                                  *find_dna_preset_profile(request.preset));
   }
+  CommonOptions& common = output.resolved_.common;
+  DnaOptions& mapping = output.resolved_.long_read();
+  RnaOptions* rna = output.resolved_.rna();
 
-  auto& common = output.resolved_.common;
-  auto& index = output.resolved_.index;
-  auto& mapping = output.resolved_.long_read();
-  auto* rna = output.resolved_.rna();
-  const PresetSeeding seeding = resolve_preset_seeding(request.preset);
-  const UserOverrides& user = request.user;
-
-  apply_secondary_and_junction_overrides(rna_mode, mapping, rna, user);
-
-  apply_placement_overrides(rna_mode, mapping, user);
-  resolve_index_identity(request, index, seeding, user);
-
-  apply_output_overrides(request, overlap_mode, common, user);
-  apply_vote_overrides(rna_mode, overlap_mode, common, mapping, rna, user);
-  apply_vote_width_overrides(rna_mode, mapping, user);
-  // On lr and lr:hq -A -B -O -E -z --score-N set the gap-fill row and the
-  // end row stays the preset's; a splice or assembly preset has one row.
-  const bool fill_row = !rna_mode && !asm_mode;
-  int& dp_match = fill_row ? mapping.fill_dp_match : mapping.cigar_dp_match;
-  int& dp_mismatch =
-      fill_row ? mapping.fill_dp_mismatch : mapping.cigar_dp_mismatch;
-  int& dp_ambi = fill_row ? mapping.fill_dp_ambi : mapping.cigar_dp_ambi;
-  int& dp_gap_open1 =
-      fill_row ? mapping.fill_dp_gap_open1 : mapping.cigar_dp_gap_open1;
-  int& dp_gap_open2 =
-      fill_row ? mapping.fill_dp_gap_open2 : mapping.cigar_dp_gap_open2;
-  int& dp_gap_extend1 =
-      fill_row ? mapping.fill_dp_gap_extend1 : mapping.cigar_dp_gap_extend1;
-  int& dp_gap_extend2 =
-      fill_row ? mapping.fill_dp_gap_extend2 : mapping.cigar_dp_gap_extend2;
-  int& dp_tail_zdrop =
-      fill_row ? mapping.fill_dp_tail_zdrop : mapping.cigar_dp_tail_zdrop;
-  int& dp_inversion_zdrop = fill_row ? mapping.fill_dp_inversion_zdrop
-                                     : mapping.cigar_dp_inversion_zdrop;
-  // A splice preset clamps a typed value; a DNA preset takes it as typed and
-  // checks the row below.
-  const auto typed = [rna_mode](int value, int floor) {
-    return rna_mode ? std::max(floor, value) : value;
-  };
-  if (user.dp_match)
-    dp_match = typed(*user.dp_match, 1);
-  if (user.dp_mismatch)
-    dp_mismatch = typed(*user.dp_mismatch, 0);
-  if (user.dp_ambi)
-    dp_ambi = typed(*user.dp_ambi, 0);
-  if (user.dp_gap_open1)
-    dp_gap_open1 = typed(*user.dp_gap_open1, 1);
-  if (user.dp_gap_open2)
-    dp_gap_open2 = typed(*user.dp_gap_open2, 0);
-  if (user.dp_gap_extend1)
-    dp_gap_extend1 = typed(*user.dp_gap_extend1, 1);
-  if (user.dp_gap_extend2)
-    dp_gap_extend2 = typed(*user.dp_gap_extend2, 0);
-  if (user.dp_tail_zdrop) {
-    if (*user.dp_tail_zdrop < 0)
-      throw std::invalid_argument("-z must be >= 0");
-    dp_tail_zdrop = *user.dp_tail_zdrop;
-    // As in minimap2, a scalar -z also sets the inversion Z-drop.
-    const int inversion_zdrop =
-        user.dp_inversion_zdrop.value_or(*user.dp_tail_zdrop);
-    if (inversion_zdrop < 0)
-      throw std::invalid_argument("inversion Z-drop must be >= 0");
-    dp_inversion_zdrop = inversion_zdrop;
-    if (rna)
-      rna->splice_inversion_zdrop = inversion_zdrop;
-  }
-  if (user.dp_tail_end_bonus)
-    mapping.cigar_dp_tail_end_bonus = *user.dp_tail_end_bonus;
-  // An assembly preset fills its gaps under that one row.
-  if (asm_mode) {
-    mapping.fill_dp_match = mapping.cigar_dp_match;
-    mapping.fill_dp_mismatch = mapping.cigar_dp_mismatch;
-    mapping.fill_dp_ambi = mapping.cigar_dp_ambi;
-    mapping.fill_dp_gap_open1 = mapping.cigar_dp_gap_open1;
-    mapping.fill_dp_gap_extend1 = mapping.cigar_dp_gap_extend1;
-    mapping.fill_dp_gap_open2 = mapping.cigar_dp_gap_open2;
-    mapping.fill_dp_gap_extend2 = mapping.cigar_dp_gap_extend2;
-    mapping.fill_dp_tail_zdrop = mapping.cigar_dp_tail_zdrop;
-    mapping.fill_dp_inversion_zdrop = mapping.cigar_dp_inversion_zdrop;
-  }
-  if (user.dp_min_dp_max) {
-    if (*user.dp_min_dp_max < 0)
-      throw std::invalid_argument("-S / --min-dp-score must be >= 0");
-    mapping.cigar_dp_min_dp_max = *user.dp_min_dp_max;
-  }
-  apply_band_and_gap_overrides(rna_mode, mapping, user);
-
-  if (rna_mode) {
-    apply_splice_overrides(mapping, rna, user);
-  }
-  // minimap2's mm_check_opt on the row -A -B -O -E --score-N set; the splice
-  // presets check theirs above.
-  if (!rna_mode) {
-    if (dp_match < 1 || dp_match > 127)
-      throw std::invalid_argument("-A must be within [1,127]");
-    if (dp_mismatch < 1 || dp_mismatch > 127)
-      throw std::invalid_argument("-B must be within [1,127]");
-    if (dp_gap_open1 <= 0 || dp_gap_extend1 <= 0 || dp_gap_open2 < 0 ||
-        dp_gap_extend2 < 0)
-      throw std::invalid_argument("-O and -E must be positive");
-    const std::int64_t q1e1 =
-        static_cast<std::int64_t>(dp_gap_open1) + dp_gap_extend1;
-    const std::int64_t q2e2 =
-        static_cast<std::int64_t>(dp_gap_open2) + dp_gap_extend2;
-    if ((dp_gap_open1 != dp_gap_open2 || dp_gap_extend1 != dp_gap_extend2) &&
-        !(dp_gap_extend1 > dp_gap_extend2 && q1e1 < q2e2))
-      throw std::invalid_argument(
-          "dual gap penalties violating E1>E2 and O1+E1<O2+E2");
-    if (q1e1 + q2e2 > 127)
-      throw std::invalid_argument(
-          "scoring system violating ({-O}+{-E})+({-O2}+{-E2}) <= 127");
-    if (dp_ambi < 0 || dp_ambi >= dp_mismatch)
-      throw std::invalid_argument("--score-N should be within [0,{-B})");
-    if (mapping.cigar_dp_tail_end_bonus < -1)
-      throw std::invalid_argument("--end-bonus must be >= -1");
-  }
-  if (!rna_mode &&
-      mapping.fill_dp_tail_zdrop < mapping.fill_dp_inversion_zdrop) {
-    throw std::invalid_argument(
-        "Z-drop should not be less than inversion-Z-drop");
-  }
-  if (!rna_mode && mapping.fill_dp_inversion_zdrop < 0) {
-    throw std::invalid_argument("inversion Z-drop should not be negative");
-  }
-  if (mapping.vote_diag_bin_width <= 0) {
-    throw std::invalid_argument(
-        "resolved vote diagonal-bin width must be > 0 "
-        "(got " +
-        std::to_string(mapping.vote_diag_bin_width) + ")");
-  }
-  // -S is in the end row's units; the inversion gates of a fill compare
-  // fill-row scores. Scaled after the checks above, which keep a typed end
-  // row's match score positive.
-  mapping.fill_dp_min_dp_max = static_cast<int>(std::min<std::int64_t>(
-      std::numeric_limits<int>::max(),
-      static_cast<std::int64_t>(mapping.cigar_dp_min_dp_max) *
-          mapping.fill_dp_match / mapping.cigar_dp_match));
-  check_vote_diag_model(mapping);
+  apply_seeding(request, resolve_preset_seeding(request.preset), output.resolved_.index);
+  apply_output(request, overlap, common);
+  apply_vote(user, overlap, common, mapping, rna);
+  apply_bands(user, mapping, rna);
+  apply_selection(user, mapping, rna);
+  apply_scoring(user, is_assembly_preset(request.preset), common.enable_full_read_cigar, mapping,
+                rna);
   return output;
 }
 

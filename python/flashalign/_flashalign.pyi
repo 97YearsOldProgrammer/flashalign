@@ -1,379 +1,366 @@
 """
-FlashAlign's compiled extension. Import `flashalign` instead: the package re-exports every name defined here.
+FlashAlign: aligns long DNA and RNA reads to a reference.
+
+    import flashalign as fa
+
+    a = fa.Aligner("ref.fa", "lr:hq", threads=8)       # a FASTA file, a .faix index, or sequences
+    for name, seq, qual in fa.fastx_read("reads.fq.gz"):
+        for h in a.map(seq):
+            print(name, h.ctg, h.r_st, h.r_en, "+-"[h.strand < 0], h.mapq, h.cigar_str)
+
+The classes and fields follow mappy, minimap2's Python package. A setting has the name of the
+command line's long option, so --min-dp-score 100 is min_dp_score=100, or a word where the option
+is a letter, so -N 5 is best_n=5: help(fa.Config) lists every one with its option. Aligner.paf()
+gives the lines `flashalign align` writes.
+
+A wrong name or value raises an error that says what is accepted. So does a setting that could
+not act, and a file that cannot be read.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping
 import os
 
-# Added by hand: stubgen skips module dunders.
+
 __version__: str
 
-
-class Config:
+class Aligner:
     """
-    Mapping options matching `flashalign align --help` and `flashalign.1`.
+    Maps reads against one reference.
 
-    None means "inherit the preset's value"; any explicit setting is
-    validated when an Aligner is built or reconfigured (ValueError on
-    refusal).
+        a = fa.Aligner('ref.fa', 'lr:hq', threads=8, best_n=10)
+        for h in a.map(read):
+            print(h.ctg, h.r_st, h.r_en, h.strand, h.mapq, h.cigar_str)
 
-        fa.Config(preset='lr:hq', threads=8, best_n=5, dp_min_score=50)
+    The reference is a FASTA file, an index (.faix), an Index, or sequences as
+    {name: sequence} or (name, sequence) pairs. A file is told apart by its content.
 
-    Aligner.config returns the resolved configuration in force, with every
-    applicable field populated.
+    The preset names the read type: 'lr' (Nanopore), 'lr:hq' (PacBio HiFi), 'splice' and
+    'splice:hq' (RNA, noisy and accurate), 'asm5', 'asm10', 'asm20' (assemblies). Left out,
+    it is the one the index was built for, else 'lr'.
+
+    Every other setting is a keyword, and help(fa.Config) lists them. One that cannot act is
+    refused with the reason. `config` takes a whole Config; keywords go over it. A warning
+    says when an index built for another preset keeps its own k and s.
+
+    map(), map_batch() and paf() may run in several threads at once and release the GIL.
     """
 
-    def __init__(self, preset: str = 'lr', *, k: int | None = None, syncmer_s: int | None = None, threads: int = 0, full_read_cigar: bool = True, dp_max_gap: int | None = None, dp_bw: int | None = None, dp_bw_long: int | None = None, min_chain_score: int | None = None, pri_ratio: float | None = None, best_n: int | None = None, min_support: int | None = None, max_vote_occ: int | None = None, vote_ratio: float | None = None, max_chain_occ: int | None = None, q_occ_frac: float | None = None, occ_dist: int | None = None, max_query_seeds: int | None = None, query_tiles: int | None = None, vote_diag_bin_width: int | None = None, vote_diag_slope_den: int | None = None, vote_diag_width_max: int | None = None, max_cands: int | None = None, dp_match: int | None = None, dp_mismatch: int | None = None, dp_score_n: int | None = None, dp_gap_open1: int | None = None, dp_gap_extend1: int | None = None, dp_gap_open2: int | None = None, dp_gap_extend2: int | None = None, dp_zdrop: int | None = None, dp_zdrop_inv: int | None = None, dp_end_bonus: int | None = None, dp_min_score: int | None = None, rna_max_intron: int | None = None, rna_strand_mode: str | None = None, rna_junction_bed: str | os.PathLike | None = None, rna_junction_bonus: int | None = None, vote_seed_spacing: int | None = None, cs: bool | str | None = 'none', emit_md: bool = False, emit_eqx: bool = False) -> None:
+    def __init__(self, target: str | os.PathLike | Index | Mapping[str, str] | Iterable[tuple[str, str]], preset: str | None = None, *, config: Config | None = None, k: int | None = None, s: int | None = None, threads: int | None = None, cigar: bool | None = None, max_gap: int | None = None, bw: int | None = None, bw_long: int | None = None, min_chain_score: int | None = None, pri_ratio: float | None = None, best_n: int | None = None, max_vote_occ: int | None = None, match: int | None = None, mismatch: int | None = None, gap_open: int | tuple[int, int] | None = None, gap_extend: int | tuple[int, int] | None = None, score_N: int | None = None, zdrop: int | None = None, zdrop_inv: int | None = None, end_bonus: int | None = None, min_dp_score: int | None = None, max_intron_len: int | None = None, splice_strand: str | None = None, junc_bed: str | os.PathLike | None = None, junc_bonus: int | None = None, cs: bool | str | None = None, MD: bool | None = None, eqx: bool | None = None) -> None: ...
+
+    def map(self, seq: str, *, name: str | None = None, cs: bool | str | None = None, MD: bool | None = None) -> list[Hit]:
         """
-        Build a Config with preset defaults overridden by any non-None keyword.
+        Maps one read: [primary, *supplementary], or [] when it does not map.
+
+        Secondary alignments are on the primary, as Hit.secondary. cs and MD go over the
+        aligner's for this call. The read's name only breaks ties between equal scores, as
+        it does on the command line.
         """
+
+    def map_batch(self, seqs: Iterable[str], *, names: Iterable[str] | None = None, cs: bool | str | None = None, MD: bool | None = None) -> list[list[Hit]]:
+        """
+        Maps many reads on the aligner's threads: what map() gives, for each in turn.
+        """
+
+    def paf(self, name: str, seq: str, *, cigar: bool | None = None, secondary: bool = False) -> str:
+        """
+        The PAF lines `flashalign align` writes for one read, or '' when it does not map.
+
+        They are those of `align -c`, or of plain `align` under cigar=False on the aligner.
+        cigar=False here only leaves the cg:Z tag out. secondary=True adds the secondary
+        alignments, as --secondary=yes.
+        """
+
+    def seq(self, name: str, start: int = 0, end: int = -1) -> str | None:
+        """A slice of the reference, or None when no sequence has that name."""
+
+    def reconfigure(self, config: Config | None = None, *, preset: str | None = None, k: int | None = None, s: int | None = None, threads: int | None = None, cigar: bool | None = None, max_gap: int | None = None, bw: int | None = None, bw_long: int | None = None, min_chain_score: int | None = None, pri_ratio: float | None = None, best_n: int | None = None, max_vote_occ: int | None = None, match: int | None = None, mismatch: int | None = None, gap_open: int | tuple[int, int] | None = None, gap_extend: int | tuple[int, int] | None = None, score_N: int | None = None, zdrop: int | None = None, zdrop_inv: int | None = None, end_bonus: int | None = None, min_dp_score: int | None = None, max_intron_len: int | None = None, splice_strand: str | None = None, junc_bed: str | os.PathLike | None = None, junc_bonus: int | None = None, cs: bool | str | None = None, MD: bool | None = None, eqx: bool | None = None) -> None:
+        """
+        Changes settings, keeping the others: reconfigure(best_n=10).
+
+        None puts a setting back to the preset's value. A Config replaces them all. When a
+        setting is refused the aligner stays as it was. k and s are the index's.
+        """
+
+    @property
+    def seq_names(self) -> list[str]:
+        """Names of the reference sequences, in the order of the index."""
+
+    @property
+    def seq_lengths(self) -> list[int]:
+        """Their lengths, in the same order."""
+
+    @property
+    def n_seq(self) -> int:
+        """Number of reference sequences."""
+
+    @property
+    def k(self) -> int:
+        """Seed length of the index."""
+
+    @property
+    def s(self) -> int:
+        """Syncmer size of the index."""
 
     @property
     def preset(self) -> str:
+        """The preset in force."""
+
+    @property
+    def config(self) -> Config:
         """
-        Preset name [-x]: 'lr', 'lr:hq', 'splice', 'splice:hq', 'asm5',
-        'asm10', or 'asm20'. Overlap presets ('ava-ont', 'ava-hifi') are refused.
+        The settings in force. repr() shows those that were given, print() all of them.
         """
 
-    @preset.setter
-    def preset(self, arg: str, /) -> None: ...
+    @property
+    def index(self) -> Index:
+        """The Index, which another Aligner can share."""
+
+    def __bool__(self) -> bool:
+        """Always True: an aligner that cannot be made raises."""
+
+    def __repr__(self) -> str:
+        """The preset, k and s, the number of sequences and of threads."""
+
+class Config:
+    """
+    The settings of an Aligner.
+
+        fa.Config('lr:hq', threads=8, best_n=10)
+
+    Aligner() takes each of them directly, as Aligner('ref.fa', 'lr:hq', best_n=10);
+    a Config carries one set to several aligners. A setting that is None or left out
+    takes the preset's value. A Config does not change once made. Aligner.config is one
+    that also holds the value of every setting in force, and print() lists them.
+
+        name             option          what it sets
+        preset           -x              Read type: 'lr', 'lr:hq', 'splice', 'splice:hq',
+                                         'asm5', 'asm10' or 'asm20'. Unset, it is the one
+                                         the index was built for, else 'lr'.
+        k                -k              Length of the seed words. An index keeps the k it was
+                                         built with.
+        s                -s              Syncmer size, 1 to k: a larger s samples more words.
+                                         An index keeps its own.
+        threads          -t              Threads of map_batch() and of building an index; 0 is
+                                         one per CPU.
+        cigar            -c              Align base by base. False only maps: no CIGAR,
+                                         approximate ends, faster.
+        max_gap          -g              Longest gap a chain or an extension crosses, in
+                                         bases.
+        bw               -r              Bandwidth at the ends of a read; on the splice
+                                         presets, of the chain.
+        bw_long          -r              Bandwidth of the chain and between its seeds; at
+                                         least bw, which on the splice presets is all it does.
+        min_chain_score  -m              DNA presets: lowest score of a chain that is kept.
+        pri_ratio        -p              Lowest score of a secondary alignment, as a share of
+                                         its primary's.
+        best_n           -N              Most secondary alignments kept per read; 0 reports
+                                         none.
+        max_vote_occ     --max-vote-occ  Skip a seed found more often than this in the
+                                         reference; 0 skips none. Unset, it follows the index.
+        match            -A              Score of a matching base.
+        mismatch         -B              Penalty of a mismatch.
+        gap_open         -O              Penalty of opening a gap, (O1, O2); one number sets
+                                         both.
+        gap_extend       -E              Penalty of a gap base, (E1, E2): n bases cost min(O1
+                                         + n*E1, O2 + n*E2).
+        score_N          --score-N       Penalty of a base against an N; below mismatch.
+        zdrop            -z              How far the score may fall before the alignment is
+                                         cut.
+        zdrop_inv        -z              DNA presets: the same where the cut may be an
+                                         inversion; at most zdrop.
+        end_bonus        --end-bonus     Score for reaching the end of the read; -1 is off.
+        min_dp_score     -S              Lowest alignment score of a record that is kept.
+        max_intron_len   -G              Splice presets: longest intron, in bases. It also
+                                         sets bw and bw_long when they are unset.
+        splice_strand    -u              Splice presets: how to find GT-AG. 'f' the reads are
+                                         on the transcript strand, 'r' on the other, 'b' on
+                                         either, 'n' leave it out.
+        junc_bed         --junc-bed      Splice presets: BED file of known junctions, which
+                                         the alignment prefers.
+        junc_bonus       --junc-bonus    Splice presets: score for a junction end found in
+                                         junc_bed.
+        cs               --cs            Write the cs difference string: True or 'short', or
+                                         'long'.
+        MD               --MD            Write the MD difference string.
+        eqx              --eqx           Write = and X in the CIGAR instead of M.
+    """
+
+    def __init__(self, preset: str | None = None, *, k: int | None = None, s: int | None = None, threads: int | None = None, cigar: bool | None = None, max_gap: int | None = None, bw: int | None = None, bw_long: int | None = None, min_chain_score: int | None = None, pri_ratio: float | None = None, best_n: int | None = None, max_vote_occ: int | None = None, match: int | None = None, mismatch: int | None = None, gap_open: int | tuple[int, int] | None = None, gap_extend: int | tuple[int, int] | None = None, score_N: int | None = None, zdrop: int | None = None, zdrop_inv: int | None = None, end_bonus: int | None = None, min_dp_score: int | None = None, max_intron_len: int | None = None, splice_strand: str | None = None, junc_bed: str | os.PathLike | None = None, junc_bonus: int | None = None, cs: bool | str | None = None, MD: bool | None = None, eqx: bool | None = None) -> None:
+        """A wrong value is refused here, with the reason."""
+
+    @property
+    def preset(self) -> str | None:
+        """The read type (-x)."""
 
     @property
     def k(self) -> int | None:
-        """Seed k-mer length [-k]; None inherits preset/index."""
-
-    @k.setter
-    def k(self, arg: int | None, /) -> None: ...
+        """Length of the seed words. An index keeps the k it was built with. (-k)"""
 
     @property
-    def syncmer_s(self) -> int | None:
-        """Closed-syncmer s [-s]; None inherits preset/index."""
-
-    @syncmer_s.setter
-    def syncmer_s(self, arg: int | None, /) -> None: ...
-
-    @property
-    def threads(self) -> int:
-        """Worker threads [-t]; 0 = available CPUs."""
-
-    @threads.setter
-    def threads(self, arg: int, /) -> None: ...
-
-    @property
-    def full_read_cigar(self) -> bool:
-        """Realize base-level CIGARs [-c]; False maps only (plain PAF)."""
-
-    @full_read_cigar.setter
-    def full_read_cigar(self, arg: bool, /) -> None: ...
-
-    @property
-    def dp_max_gap(self) -> int | None:
-        """Maximum elongation/chain gap [-g]; None = preset."""
-
-    @dp_max_gap.setter
-    def dp_max_gap(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_bw(self) -> int | None:
+    def s(self) -> int | None:
         """
-        First -r bandwidth: read-end extension band (DNA) or fine-chain band
-        (splice); None = preset (or rna_max_intron on splice).
+        Syncmer size, 1 to k: a larger s samples more words. An index keeps its own. (-s)
         """
 
-    @dp_bw.setter
-    def dp_bw(self, arg: int | None, /) -> None: ...
+    @property
+    def threads(self) -> int | None:
+        """
+        Threads of map_batch() and of building an index; 0 is one per CPU. (-t)
+        """
 
     @property
-    def dp_bw_long(self) -> int | None:
+    def cigar(self) -> bool | None:
         """
-        Second -r bandwidth: gap-fill and chain band (DNA) or bound on dp_bw
-        (splice); None = preset (or rna_max_intron on splice).
+        Align base by base. False only maps: no CIGAR, approximate ends, faster. (-c)
         """
 
-    @dp_bw_long.setter
-    def dp_bw_long(self, arg: int | None, /) -> None: ...
+    @property
+    def max_gap(self) -> int | None:
+        """Longest gap a chain or an extension crosses, in bases. (-g)"""
+
+    @property
+    def bw(self) -> int | None:
+        """
+        Bandwidth at the ends of a read; on the splice presets, of the chain. (-r)
+        """
+
+    @property
+    def bw_long(self) -> int | None:
+        """
+        Bandwidth of the chain and between its seeds; at least bw, which on the splice presets is all it does. (-r)
+        """
 
     @property
     def min_chain_score(self) -> int | None:
-        """Minimal chaining score [-m]; DNA only; None = preset."""
-
-    @min_chain_score.setter
-    def min_chain_score(self, arg: int | None, /) -> None: ...
+        """DNA presets: lowest score of a chain that is kept. (-m)"""
 
     @property
     def pri_ratio(self) -> float | None:
-        """Min secondary-to-primary score ratio [-p], in [0, 1]; None = preset."""
-
-    @pri_ratio.setter
-    def pri_ratio(self, arg: float | None, /) -> None: ...
+        """
+        Lowest score of a secondary alignment, as a share of its primary's. (-p)
+        """
 
     @property
     def best_n(self) -> int | None:
-        """
-        Secondary alignments retained per read [-N]; 0 suppresses secondaries;
-        None = preset.
-        """
-
-    @best_n.setter
-    def best_n(self, arg: int | None, /) -> None: ...
-
-    @property
-    def min_support(self) -> int | None:
-        """Minimal seeds on a vote peak [--min-support]; None = preset."""
-
-    @min_support.setter
-    def min_support(self, arg: int | None, /) -> None: ...
+        """Most secondary alignments kept per read; 0 reports none. (-N)"""
 
     @property
     def max_vote_occ(self) -> int | None:
         """
-        Vote seed occurrence cap [--max-vote-occ]; 0 = off, >0 = fixed cap,
-        None = preset/index quantile rule.
+        Skip a seed found more often than this in the reference; 0 skips none. Unset, it follows the index. (--max-vote-occ)
         """
 
-    @max_vote_occ.setter
-    def max_vote_occ(self, arg: int | None, /) -> None: ...
+    @property
+    def match(self) -> int | None:
+        """Score of a matching base. (-A)"""
 
     @property
-    def vote_ratio(self) -> float | None:
-        """
-        Min vote-to-best-vote ratio to keep a peak [--vote-ratio], [0, 1];
-        0 = admit by count; DNA only; None = preset.
-        """
-
-    @vote_ratio.setter
-    def vote_ratio(self, arg: float | None, /) -> None: ...
+    def mismatch(self) -> int | None:
+        """Penalty of a mismatch. (-B)"""
 
     @property
-    def max_chain_occ(self) -> int | None:
+    def gap_open(self) -> tuple[int, int] | None:
+        """Penalty of opening a gap, (O1, O2); one number sets both. (-O)"""
+
+    @property
+    def gap_extend(self) -> tuple[int, int] | None:
         """
-        Dense-chain pool occurrence gate [--max-chain-occ]; 0 = off, None =
-        follow max_vote_occ; DNA only.
+        Penalty of a gap base, (E1, E2): n bases cost min(O1 + n*E1, O2 + n*E2). (-E)
         """
 
-    @max_chain_occ.setter
-    def max_chain_occ(self, arg: int | None, /) -> None: ...
+    @property
+    def score_N(self) -> int | None:
+        """Penalty of a base against an N; below mismatch. (--score-N)"""
 
     @property
-    def q_occ_frac(self) -> float | None:
-        """
-        Within-read repeat filter fraction [--q-occ-frac], [0, 1]; 0 = off;
-        None = preset.
-        """
-
-    @q_occ_frac.setter
-    def q_occ_frac(self, arg: float | None, /) -> None: ...
+    def zdrop(self) -> int | None:
+        """How far the score may fall before the alignment is cut. (-z)"""
 
     @property
-    def occ_dist(self) -> int | None:
+    def zdrop_inv(self) -> int | None:
         """
-        Sample a seed over the occurrence cap every INT bp [-e]; 0 = off;
-        None = preset (500 on lr/lr:hq/splice/splice:hq, 0 on asm*).
+        DNA presets: the same where the cut may be an inversion; at most zdrop. (-z)
         """
 
-    @occ_dist.setter
-    def occ_dist(self, arg: int | None, /) -> None: ...
+    @property
+    def end_bonus(self) -> int | None:
+        """Score for reaching the end of the read; -1 is off. (--end-bonus)"""
 
     @property
-    def max_query_seeds(self) -> int | None:
-        """Vote seeds per strand [-v NUM1]; 0 = all; DNA only; None = preset."""
-
-    @max_query_seeds.setter
-    def max_query_seeds(self, arg: int | None, /) -> None: ...
+    def min_dp_score(self) -> int | None:
+        """Lowest alignment score of a record that is kept. (-S)"""
 
     @property
-    def query_tiles(self) -> int | None:
-        """Query tiles per read [-v NUM2], 1..4096; DNA only; None = preset."""
-
-    @query_tiles.setter
-    def query_tiles(self, arg: int | None, /) -> None: ...
-
-    @property
-    def vote_diag_bin_width(self) -> int | None:
-        """Base vote diagonal bin width [-W NUM1]; None = preset."""
-
-    @vote_diag_bin_width.setter
-    def vote_diag_bin_width(self, arg: int | None, /) -> None: ...
-
-    @property
-    def vote_diag_slope_den(self) -> int | None:
+    def max_intron_len(self) -> int | None:
         """
-        Read-length divisor widening -W [-W NUM2]; 0 = fixed width; DNA only;
-        None = preset.
+        Splice presets: longest intron, in bases. It also sets bw and bw_long when they are unset. (-G)
         """
 
-    @vote_diag_slope_den.setter
-    def vote_diag_slope_den(self, arg: int | None, /) -> None: ...
-
     @property
-    def vote_diag_width_max(self) -> int | None:
-        """Cap on adaptive vote bin width [--dw-max]; DNA only; None = preset."""
-
-    @vote_diag_width_max.setter
-    def vote_diag_width_max(self, arg: int | None, /) -> None: ...
-
-    @property
-    def max_cands(self) -> int | None:
+    def splice_strand(self) -> str | None:
         """
-        Max placement candidates per strand [--max-cands], 1..64; DNA only;
-        None = preset.
+        Splice presets: how to find GT-AG. 'f' the reads are on the transcript strand, 'r' on the other, 'b' on either, 'n' leave it out. (-u)
         """
 
-    @max_cands.setter
-    def max_cands(self, arg: int | None, /) -> None: ...
-
     @property
-    def dp_match(self) -> int | None:
-        """DP matching score [-A]; None = preset."""
-
-    @dp_match.setter
-    def dp_match(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_mismatch(self) -> int | None:
-        """DP mismatch penalty [-B]; None = preset."""
-
-    @dp_mismatch.setter
-    def dp_mismatch(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_score_n(self) -> int | None:
-        """DP ambiguous-base penalty [--score-N]; None = preset."""
-
-    @dp_score_n.setter
-    def dp_score_n(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_gap_open1(self) -> int | None:
-        """First gap-open penalty [-O NUM1]; None = preset."""
-
-    @dp_gap_open1.setter
-    def dp_gap_open1(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_gap_extend1(self) -> int | None:
-        """First gap-extension penalty [-E NUM1]; None = preset."""
-
-    @dp_gap_extend1.setter
-    def dp_gap_extend1(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_gap_open2(self) -> int | None:
-        """Second gap-open penalty [-O NUM2]; None = preset."""
-
-    @dp_gap_open2.setter
-    def dp_gap_open2(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_gap_extend2(self) -> int | None:
-        """Second gap-extension penalty [-E NUM2]; None = preset."""
-
-    @dp_gap_extend2.setter
-    def dp_gap_extend2(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_zdrop(self) -> int | None:
-        """Z-drop score [-z NUM1]; None = preset."""
-
-    @dp_zdrop.setter
-    def dp_zdrop(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_zdrop_inv(self) -> int | None:
-        """Inversion Z-drop score [-z NUM2]; None follows dp_zdrop."""
-
-    @dp_zdrop_inv.setter
-    def dp_zdrop_inv(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_end_bonus(self) -> int | None:
-        """Alignment end bonus [--end-bonus], >= -1; None = preset."""
-
-    @dp_end_bonus.setter
-    def dp_end_bonus(self, arg: int | None, /) -> None: ...
-
-    @property
-    def dp_min_score(self) -> int | None:
-        """Minimal peak DP alignment score [-S / --min-dp-score]; None = preset."""
-
-    @dp_min_score.setter
-    def dp_min_score(self, arg: int | None, /) -> None: ...
-
-    @property
-    def rna_max_intron(self) -> int | None:
+    def junc_bed(self) -> str | None:
         """
-        Maximum intron length [-G]; also sets dp_bw/dp_bw_long; splice only;
-        None = preset.
+        Splice presets: BED file of known junctions, which the alignment prefers. (--junc-bed)
         """
 
-    @rna_max_intron.setter
-    def rna_max_intron(self, arg: int | None, /) -> None: ...
+    @property
+    def junc_bonus(self) -> int | None:
+        """
+        Splice presets: score for a junction end found in junc_bed. (--junc-bonus)
+        """
 
     @property
-    def rna_strand_mode(self) -> str | None:
-        """
-        Transcript strand [-u]: 'auto'/'b', 'forward'/'f', 'reverse'/'r', or
-        'none'/'n'; splice only; None = preset.
-        """
-
-    @rna_strand_mode.setter
-    def rna_strand_mode(self, arg: str | None, /) -> None: ...
+    def cs(self) -> bool | str | None:
+        """Write the cs difference string: True or 'short', or 'long'. (--cs)"""
 
     @property
-    def rna_junction_bed(self) -> str | None:
-        """Known-junction BED6/BED12 path [--junc-bed]; splice only; None = off."""
-
-    @rna_junction_bed.setter
-    def rna_junction_bed(self, arg: str | os.PathLike | None, /) -> None: ...
+    def MD(self) -> bool | None:
+        """Write the MD difference string. (--MD)"""
 
     @property
-    def rna_junction_bonus(self) -> int | None:
-        """
-        Known-junction endpoint bonus [--junc-bonus], [0, 127]; splice only;
-        None = preset.
-        """
+    def eqx(self) -> bool | None:
+        """Write = and X in the CIGAR instead of M. (--eqx)"""
 
-    @rna_junction_bonus.setter
-    def rna_junction_bonus(self, arg: int | None, /) -> None: ...
+    def __eq__(self, other: object, /) -> bool: ...
 
-    @property
-    def vote_seed_spacing(self) -> int | None:
-        """
-        One vote seed per INT query bases, >= 128 per strand [--vote-spacing];
-        0 = fixed 128; splice only; None = preset.
-        """
-
-    @vote_seed_spacing.setter
-    def vote_seed_spacing(self, arg: int | None, /) -> None: ...
-
-    @property
-    def cs(self) -> str:
-        """
-        cs:Z difference string form [--cs]: 'none', 'short' or 'long'.
-        Accepts None/False/True for 'none'/'none'/'short'.
-        """
-
-    @cs.setter
-    def cs(self, value: bool | str | None) -> None: ...
-
-    @property
-    def emit_md(self) -> bool:
-        """Emit the MD:Z difference string [--MD]."""
-
-    @emit_md.setter
-    def emit_md(self, arg: bool, /) -> None: ...
-
-    @property
-    def emit_eqx(self) -> bool:
-        """Write =/X CIGAR operators instead of M [--eqx]."""
-
-    @emit_eqx.setter
-    def emit_eqx(self, arg: bool, /) -> None: ...
-
-    def __eq__(self, arg: object, /) -> bool: ...
+    def __hash__(self) -> int: ...
 
     def __repr__(self) -> str:
-        """The preset, plus every field that differs from the struct default."""
+        """The preset and the settings that were given."""
+
+    def __str__(self) -> str:
+        """Every setting in force, one a line; as repr() off an aligner."""
+
+class FastxReader:
+    """
+    The records of one FASTA or FASTQ file, from fastx_read().
+
+    An iterator that several threads may share, and a context manager that closes the file.
+    """
+
+    def __iter__(self) -> FastxReader:
+        """Itself."""
+
+    def __enter__(self) -> FastxReader:
+        """Itself."""
+
+    def __exit__(self, exc_type: object | None = None, exc_val: object | None = None, exc_tb: object | None = None) -> None:
+        """Closes the file."""
+
+    def close(self) -> None:
+        """Closes the file. Reading on is then a ValueError."""
+
+    @property
+    def closed(self) -> bool:
+        """Whether it was closed."""
+
+    def __next__(self) -> tuple[str, str, str | None] | tuple[str, str, str | None, str | None]:
+        """The next record."""
 
 class Hit:
     """
@@ -448,14 +435,14 @@ class Hit:
     @property
     def cs(self) -> str:
         """
-        cs:Z difference string; "" unless Config.cs or map(cs=...) asks
+        cs:Z difference string; "" unless the setting cs or map(cs=...) asks
         for it.
         """
 
     @property
     def MD(self) -> str:
         """
-        MD:Z difference string; "" unless Config.emit_md or map(MD=True)
+        MD:Z difference string; "" unless the setting MD or map(MD=True)
         asks for it.
         """
 
@@ -533,266 +520,106 @@ class Hit:
 
 class Index:
     """
-    A closed-syncmer seed index, with its reference embedded.
+    A seed index, with its reference in it.
 
-    An Index is reference-counted, so several Aligners can share one
-    copy; Aligner.index returns the one an aligner uses.
+        idx = fa.Index.load('ref.faix')             # from flashalign index, or save()
+        idx = fa.Index.build('ref.fa', 'lr:hq')
 
-        idx = fa.Index.load('ref.faix')       # a .faix written by the CLI
-        idx = fa.Index.build_from_fasta('ref.fa', *fa.preset_seeding('lr:hq'), preset='lr:hq')
-
-    k and syncmer_s are fixed when the index is built, and mapping always
-    uses the index's pair.
+    Aligner('ref.fa') builds one by itself. Building it apart is for saving it, or for
+    sharing it between aligners, which costs no memory.
     """
 
     @staticmethod
     def load(path: str | os.PathLike) -> Index:
-        """Load a .faix seed index written by `flashalign index` or save()."""
+        """Loads a .faix file."""
 
     @staticmethod
-    def build(sequences: Mapping[str, str] | Sequence[tuple[str, str]], k: int = 21, syncmer_s: int = 9, threads: int = 0, *, preset: str = '') -> Index:
+    def build(target: str | os.PathLike | Mapping[str, str] | Iterable[tuple[str, str]], preset: str | None = None, *, k: int | None = None, s: int | None = None, threads: int | None = None) -> Index:
         """
-        Build an index from a {name: seq} mapping or [(name, seq), ...].
+        Builds an index of a FASTA file, plain or gzip'd ('-' for stdin), or of sequences
+        as {name: sequence} or (name, sequence) pairs.
 
-        Contigs are sorted by name as the CLI sorts them; empty sequences
-        are skipped, and duplicate or empty contig names raise ValueError.
-        """
-
-    @staticmethod
-    def build_from_fasta(path: str | os.PathLike, k: int = 21, syncmer_s: int = 9, threads: int = 0, *, preset: str = '') -> Index:
-        """
-        Build an index from a reference FASTA on disk.
-
-        Plain, gzip or bgzf, or '-' for stdin, read with the CLI's reader.
-        Pass *preset_seeding(name), preset=name for presets other than 'lr'.
+        The preset, 'lr' when left out, gives k and s, and the index records it. Sequences
+        are kept in the order of their names, and empty ones are skipped.
         """
 
     @staticmethod
     def is_index_file(path: str | os.PathLike) -> bool:
         """
-        Is this path a .faix seed index?
-
-        Decided from the file header, not the name. False, never an
-        exception, for '-', an unopenable path, or a non-.faix file.
+        Whether a file is a .faix index, by its content. False for one that cannot be opened.
         """
 
     def save(self, path: str | os.PathLike) -> None:
-        """Write this index to `path` as a .faix."""
+        """Writes the index to a .faix file, which flashalign align reads too."""
 
     def seq(self, name: str, start: int = 0, end: int = -1) -> str | None:
         """
-        One slice of the embedded reference, or None for an unknown contig.
+        A slice of a reference sequence, or None when none has that name.
 
-        Uppercase, with every non-ACGT base as 'N'. end=-1 means the
-        contig end, clamped like mappy's Aligner.seq().
+        In upper case, with N for every base but A, C, G and T. end=-1 is the end of the
+        sequence, and a range past it is cut, as mappy's Aligner.seq() does.
         """
 
     @property
     def k(self) -> int:
-        """Seed k-mer length this index was built with."""
-
-    @property
-    def syncmer_s(self) -> int:
-        """Closed-syncmer s this index was built with."""
-
-    @property
-    def has_reference(self) -> bool:
-        """True when the index embeds its reference."""
-
-    @property
-    def memory_mb(self) -> float:
-        """Memory held by the index, in megabytes."""
-
-    @property
-    def total_bp(self) -> int:
-        """Total reference bases indexed."""
-
-    @property
-    def preset(self) -> str:
-        """The preset name the .faix header records, or ''."""
-
-    @property
-    def seq_names(self) -> list[str]:
-        """Contig names, in index order (sorted by name)."""
-
-    @property
-    def seq_lengths(self) -> list[int]:
-        """Contig lengths in bases, in seq_names order."""
-
-    @property
-    def n_seq(self) -> int:
-        """Number of contigs in the index."""
-
-    def __repr__(self) -> str:
-        """The seeding, the contig count, the size and any recorded preset."""
-
-class Aligner:
-    """
-    An aligner over one reference, in the mappy manner.
-
-        a = fa.Aligner('ref.fa', preset='lr:hq')   # or 'ref.faix', Index, or {name: seq}
-        for h in a.map(read_seq):
-            print(h.ctg, h.r_st, h.r_en, h.strand, h.mapq, h.cigar_str)
-
-    `target` is a path (str or os.PathLike), an Index, a {name: seq}
-    mapping, or a [(name, seq), ...] sequence. A path is judged by its
-    content: a .faix is loaded, anything else is indexed as FASTA using
-    Config.k / Config.syncmer_s when set, else the preset's seeding.
-
-    `preset` defaults to the preset the .faix records, or 'lr' when it
-    records none. An explicit preset wins over the index's.
-
-    `config` replaces the preset-derived configuration; a `config` and a
-    `preset` that disagree raise ValueError. If `threads` is 0, FASTA or
-    in-memory index building uses `config.threads`.
-
-    map(), map_batch(), and paf() are thread-safe and release the GIL.
-    """
-
-    def __init__(self, target: str | os.PathLike | Index | Mapping[str, str] | Sequence[tuple[str, str]], preset: str | None = None, *, threads: int = 0, config: Config | None = None) -> None:
-        """Aligner(target, preset=None, *, threads=0, config=None)"""
-
-    def map(self, seq: str, *, name: str | None = None, cs: bool | str | None = None, MD: bool | None = None) -> list[Hit]:
-        """
-        Align one read; returns [primary, *supplementary] or [] if unmapped.
-
-        Pass `name` to seed equal-score tie-breaking identically to the CLI.
-        Rival hypotheses stay on the primary's `.secondary` (unless best_n=0).
-        cs and MD override Config.cs / Config.emit_md for this call.
-        """
-
-    def map_batch(self, seqs: Sequence[str], *, names: Sequence[str] | None = None, cs: bool | str | None = None, MD: bool | None = None) -> list[list[Hit]]:
-        """
-        Align many reads on `threads` workers; one inner list per read.
-
-        Pass `names` (same length as `seqs`) for CLI-identical tie-breaking.
-        """
-
-    def paf(self, name: str, seq: str, *, cigar: bool | None = None, secondary: bool = False) -> str:
-        """
-        The CLI's PAF record(s) for one read, newline-terminated ('' if unmapped).
-
-        cigar=None follows Config.full_read_cigar (giving `flashalign align -c`
-        output when True and plain map-only PAF when False); an explicit cigar
-        that contradicts Config.full_read_cigar raises ValueError.
-        secondary=True also emits secondary rows (as --secondary=yes).
-        """
-
-    def seq(self, name: str, start: int = 0, end: int = -1) -> str | None:
-        """A slice of the reference, or None for an unknown contig."""
-
-    def reconfigure(self, config: Config) -> None:
-        """
-        Install a new configuration on this aligner.
-
-        Explicit k or syncmer_s must match the index's; None inherits them.
-        Thread-safe against concurrent map() calls.
-        """
-
-    @property
-    def seq_names(self) -> list[str]:
-        """Reference contig names, in index order."""
-
-    @property
-    def seq_lengths(self) -> list[int]:
-        """Reference contig lengths, in seq_names order."""
-
-    @property
-    def n_seq(self) -> int:
-        """Number of reference contigs."""
-
-    @property
-    def k(self) -> int:
-        """Seed k-mer length, which is always the index's."""
+        """Seed length."""
 
     @property
     def s(self) -> int:
-        """Closed-syncmer s, which is always the index's."""
+        """Syncmer size."""
+
+    @property
+    def has_reference(self) -> bool:
+        """
+        Whether it holds the reference, which a CIGAR and the splice presets need.
+        """
+
+    @property
+    def memory_mb(self) -> float:
+        """Memory it takes, in megabytes."""
+
+    @property
+    def total_bp(self) -> int:
+        """Bases of the reference."""
 
     @property
     def preset(self) -> str:
-        """The preset this aligner resolved its configuration from."""
+        """The preset it was built for, or '' when it records none."""
 
     @property
-    def config(self) -> Config:
-        """A copy of the resolved configuration in force."""
+    def seq_names(self) -> list[str]:
+        """Names of the reference sequences, sorted."""
 
     @property
-    def index(self) -> Index:
-        """The reference-counted Index this aligner maps against."""
+    def seq_lengths(self) -> list[int]:
+        """Their lengths, in the same order."""
 
-    def __bool__(self) -> bool:
-        """
-        Always True: a failed construction raises instead of returning a falsy object.
-        """
+    @property
+    def n_seq(self) -> int:
+        """Number of reference sequences."""
 
     def __repr__(self) -> str:
-        """The preset, seeding, contig count and thread count."""
-
-class FastxReader:
-    """
-    A thread-safe context-managed iterator over one FASTA/FASTQ file.
-
-    Made by fastx_read(); yields (name, seq, qual) tuples, or
-    (name, seq, qual, comment) with read_comment=True. Reads plain, gzip
-    and bgzf files (multi-member gzip included) and '-' for stdin;
-    refuses BAM, CRAM and SAM text. Sequences are uppercased.
-    """
-
-    def __iter__(self) -> FastxReader:
-        """The reader is its own iterator."""
-
-    def __enter__(self) -> FastxReader:
-        """Enter a `with` block; closes the file on exit."""
-
-    def __exit__(self, exc_type: object | None = None, exc_val: object | None = None, exc_tb: object | None = None) -> None:
-        """Close the underlying file on exiting a `with` block."""
-
-    def close(self) -> None:
-        """Close the underlying file handle immediately (idempotent)."""
-
-    @property
-    def closed(self) -> bool:
-        """True once close() has been called."""
-
-    def __next__(self) -> tuple[str, str, str | None] | tuple[str, str, str | None, str | None]:
-        """
-        The next record, or StopIteration at end of file.
-
-        The GIL is released around each read. `qual` is None for FASTA,
-        and `comment` is None when the header carries none.
-        """
+        """k and s, the number of sequences, their bases and the preset."""
 
 def fastx_read(path: str | os.PathLike, read_comment: bool = False) -> FastxReader:
     """
-    Iterate one FASTA/FASTQ file: (name, seq, qual) per record.
+    Reads a FASTA or FASTQ file, plain or gzip'd, or '-' for stdin.
 
         with fa.fastx_read('reads.fq.gz') as reader:
             for name, seq, qual in reader:
                 ...
 
-    `qual` is None for FASTA. read_comment=True yields four-tuples
-    (name, seq, qual, comment). Plain, gzip and bgzf are read, and
-    path='-' reads stdin; BAM, CRAM and SAM text raise RuntimeError.
-    Unopenable paths raise FileNotFoundError / OSError.
-    """
-
-def revcomp(seq: str) -> str:
-    """
-    Reverse complement, as mappy's revcomp().
-
-    IUPAC codes are complemented (R<->Y, K<->M, B<->V, D<->H; S, W
-    and N map to themselves), case is kept, U becomes A, and any
-    other character is kept as is, in reversed position.
+    qual is None for FASTA. read_comment=True adds the rest of the header line, or None, as
+    a fourth value. Sequences are in upper case. A file that holds something else is refused.
     """
 
 def preset_seeding(preset: str) -> tuple[int, int]:
+    """The k and s a preset builds its index with, as (k, s)."""
+
+def revcomp(seq: str) -> str:
     """
-    The (k, syncmer_s) a preset builds its index with.
+    The reverse complement of a sequence.
 
-        fa.Index.build_from_fasta('ref.fa', *fa.preset_seeding('lr:hq'))
-
-    Mapping always uses the index's own seeding, so an index built with
-    Index.build_from_fasta for a preset other than 'lr' needs this pair.
-    Raises ValueError for an unknown or unsupported preset.
+    IUPAC codes are complemented, case is kept, U becomes A, and any other character stays
+    as it is, as in mappy's revcomp().
     """

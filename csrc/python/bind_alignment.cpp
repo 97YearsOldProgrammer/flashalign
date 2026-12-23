@@ -67,7 +67,7 @@ std::vector<std::pair<int, int>> cigar_tuples(const std::string& sam_cigar) {
     }
     if (found == nullptr) {
       throw std::runtime_error(
-          std::string("flashalign: CIGAR operation not in \"MIDNSHP=XB\": ") +
+          std::string("CIGAR operation not in \"MIDNSHP=XB\": ") +
           op.second);
     }
     tuples.emplace_back(op.first, static_cast<int>(found - kCigarOps));
@@ -168,11 +168,11 @@ void bind_alignment(nb::module_& module) {
           "The same CIGAR as a string; the PAF cg:Z value (clips dropped).")
       .def_prop_ro(
           "cs", [](const Hit& hit) { return hit.record.cs; },
-          "cs:Z difference string; \"\" unless Config.cs or map(cs=...) asks\n"
+          "cs:Z difference string; \"\" unless the setting cs or map(cs=...) asks\n"
           "for it.")
       .def_prop_ro(
           "MD", [](const Hit& hit) { return hit.record.md; },
-          "MD:Z difference string; \"\" unless Config.emit_md or map(MD=True)\n"
+          "MD:Z difference string; \"\" unless the setting MD or map(MD=True)\n"
           "asks for it.")
       .def_prop_ro(
           "score", [](const Hit& hit) { return hit.record.score; },

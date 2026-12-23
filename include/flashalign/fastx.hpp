@@ -23,7 +23,10 @@ struct FastxRecord {
  */
 class FastxReader {
  public:
-  /** @throws std::system_error if the path cannot be opened; std::runtime_error for unsupported format */
+  /**
+   * @throws std::filesystem::filesystem_error if the path cannot be opened
+   * @throws std::runtime_error for a file that is neither FASTA nor FASTQ
+   */
   explicit FastxReader(const std::string& path);
   ~FastxReader();
   FastxReader(FastxReader&&) noexcept;

@@ -1,6 +1,7 @@
 // Shared declarations for the nanobind module. The bindings use only the public API
-// (<flashalign/*.hpp>) and only change representation: CIGARs become mappy's (length, op)
-// tuples and each record tree is flattened into the CLI's record order.
+// (<flashalign/*.hpp>) and only change representation: Python values become settings and
+// sequences, CIGARs become mappy's (length, op) tuples and each record tree is flattened into the
+// command line's record order.
 #pragma once
 
 #include <nanobind/nanobind.h>
@@ -11,7 +12,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 // One record as Aligner.map() returns it: a node of the Alignment tree, plus whether it is a
@@ -21,22 +21,38 @@ struct Hit {
   bool supplementary = false;
 };
 
-// Accepted Python values for cs: False/None/'none', True/'short', 'long'.
-using CsInput = std::optional<std::variant<bool, std::string>>;
-
 // The primary, then its supplementary segments; empty for an unmapped read. Secondary
 // hypotheses stay on the primary Hit.
 std::vector<Hit> flatten_hits(flashalign::Alignment record);
 
-// Converts CsInput to CsMode; throws std::invalid_argument on an unrecognized string.
-flashalign::CsMode parse_cs_input(const CsInput& value);
+// flashalign.Config: what the user set and, on an aligner, the value of every setting in force.
+struct PyConfig {
+  flashalign::Config typed;
+  std::optional<flashalign::Config> in_force;
+};
 
-// "none", "short" or "long".
-const char* cs_mode_name(flashalign::CsMode mode);
+// Each reader below throws a TypeError or ValueError that names the argument, says what it takes
+// and shows what it got.
 
-// Extracts [(name, seq), ...] from a Mapping[str, str] or Sequence[tuple[str, str]].
-std::vector<std::pair<std::string, std::string>>
-extract_named_sequences(nanobind::handle obj);
+// Sets the setting `name` of `config`; None unsets it.
+void set_setting(flashalign::Config& config, const std::string& name, nanobind::handle value);
+// Gives `config` the setting `name` of `from`, which has it.
+void copy_setting(flashalign::Config& config, const std::string& name,
+                  const flashalign::Config& from);
+std::optional<flashalign::CsMode> read_cs(nanobind::handle value);
+std::optional<bool> read_flag(const char* name, nanobind::handle value);
+std::string read_text(const char* name, nanobind::handle value);
+// The bases of one sequence, for the function `where`.
+std::string read_sequence(const char* where, nanobind::handle value);
+// The path a str or os.PathLike spells, or nullopt for any other object.
+std::optional<std::string> read_path(nanobind::handle value);
+// The sequences of a {name: sequence} mapping or of (name, sequence) pairs.
+std::vector<std::pair<std::string, std::string>> read_references(nanobind::handle value);
+// `value` as a message shows it: itself when short, else its type.
+std::string shown(nanobind::handle value);
+
+// "k: int | None = None, ..." for every setting but the preset, or for the ones an index is built by.
+std::string settings_signature(bool of_an_index = false);
 
 void bind_alignment(nanobind::module_& module);
 void bind_aligner(nanobind::module_& module);

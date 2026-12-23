@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
-#include <cctype>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -39,18 +38,6 @@ bool posting_density_boundaries_valid(
 
 namespace fa { namespace cpu { namespace lr {
 
-static std::string long_occ_policy_token(std::string value) {
-    std::transform(
-        value.begin(),
-        value.end(),
-        value.begin(),
-        [](unsigned char c) {
-            const char lower = static_cast<char>(std::tolower(c));
-            return lower == '-' ? '_' : lower;
-        });
-    return value;
-}
-
 std::string long_occ_policy_name(LongOccPolicy policy) {
     switch (policy) {
         case LongOccPolicy::Fixed:
@@ -61,30 +48,6 @@ std::string long_occ_policy_name(LongOccPolicy policy) {
         default:
             return "off";
     }
-}
-
-LongOccPolicy long_occ_policy_from_string(
-    const std::string& value,
-    LongOccPolicy fallback
-) {
-    const std::string mode = long_occ_policy_token(value);
-    if (mode == "off" || mode == "none" || mode == "0") {
-        return LongOccPolicy::Off;
-    }
-    if (mode == "fixed" || mode == "cap" || mode == "cap_fixed") {
-        return LongOccPolicy::Fixed;
-    }
-    if (mode == "platform" || mode == "platform_fixed") {
-        return LongOccPolicy::Platform;
-    }
-    return fallback;
-}
-
-bool long_occ_policy_string_valid(const std::string& value) {
-    const std::string mode = long_occ_policy_token(value);
-    return mode == "off" || mode == "none" || mode == "0" ||
-           mode == "fixed" || mode == "cap" || mode == "cap_fixed" ||
-           mode == "platform" || mode == "platform_fixed";
 }
 
 bool LongReadSeedContext::syncmer_occ_aware_active() const {

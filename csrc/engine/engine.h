@@ -229,6 +229,8 @@ public:
   // Lengths in chromosome_names() order, available even when the bases were not unpacked.
   std::vector<int64_t> chromosome_lengths() const;
   int get_index_syncmer_s() const;
+  // The introns of the --junc-bed file; 0 without one.
+  std::uint64_t known_introns() const;
   // The DNA lane's geometry for a read of `read_length` bp, as map_read
   // derives it (--show-config).
   DnaReadGeometry dna_read_geometry(int read_length) const;

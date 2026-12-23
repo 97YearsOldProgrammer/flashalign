@@ -3,6 +3,7 @@
 
 #include "../seed/seed.h" // LongOccPolicy
 #include "../vote/vote.h"
+#include "settings.h" // CsMode, UserOverrides
 
 #include <algorithm>
 #include <array>
@@ -29,9 +30,6 @@ struct IndexIdentity {
   int syncmer_s = 9;
   int syncmer_downsample = 1;
 };
-
-// cs:Z form (minimap2 --cs[=short|long]); None emits no cs:Z.
-enum class CsMode { None, Short, Long };
 
 struct CommonOptions {
   int num_threads = 1;
@@ -480,97 +478,7 @@ struct IndexMetadata {
   int syncmer_s = 0;
 };
 
-// Explicit overrides; std::nullopt keeps the value from the layer below.
-struct UserOverrides {
-  // With an index, k and s must match it; otherwise they override the
-  // preset. downsample applies to queries only.
-  std::optional<int> k;
-  std::optional<int> syncmer_s;
-  std::optional<int> syncmer_downsample;
-
-  std::optional<int> min_support;
-  // -m, minimap2's min_chain_score, >= 1. DNA presets only.
-  std::optional<int> min_chain_score;
-  // -v NUM1 and the Python Config.max_query_seeds, >= 0. DNA presets only.
-  std::optional<int> max_query_seeds_per_strand;
-  // -v NUM2, 1..kMaxQueryTiles. DNA presets only.
-  std::optional<int> query_tiles;
-  std::optional<int>
-      num_threads; // the CLI passes the resolved count
-  std::optional<bool> enable_full_read_cigar;
-  // --cs, --MD and --eqx; apply wherever a CIGAR is realized.
-  std::optional<CsMode> cs;
-  std::optional<bool> emit_md;
-  std::optional<bool> emit_eqx;
-  // -W NUM1 and the Python Config.vote_diag_bin_width, > 0: the base width,
-  // which leaves the preset's adaptive model on.
-  std::optional<int> vote_diag_bin_width;
-  // -W NUM2 and --dw-max, the adaptive model's divisor and cap; den == 0
-  // drops the length term. DNA presets only.
-  std::optional<int> vote_diag_slope_den;
-  std::optional<int> vote_diag_width_max;
-  std::optional<int> primary_occ_cap;
-  std::optional<int> long_occ_cap;
-  std::optional<std::string> occ_policy;
-
-  // DP scoring (-A, -B, --score-N, -O, -E, -z, --end-bonus).
-  std::optional<int> dp_match;
-  std::optional<int> dp_mismatch;
-  std::optional<int> dp_ambi;
-  std::optional<int> dp_gap_open1;
-  std::optional<int> dp_gap_open2;
-  std::optional<int> dp_gap_extend1;
-  std::optional<int> dp_gap_extend2;
-  std::optional<int> dp_tail_zdrop;
-  std::optional<int> dp_inversion_zdrop; // -z's second value
-  std::optional<int> dp_tail_end_bonus;
-  std::optional<int> dp_min_dp_max; // -S (minimap2 -s)
-  // DP bandwidths (-r INT[,INT]) and maximum gap (-g). On a DNA preset the
-  // second bandwidth also bands the dense chains. On a splice preset the
-  // first bandwidth is only the fine chain's band and the second only bounds
-  // it; both apply after rna_max_intron, which sets both.
-  std::optional<int> dp_bw;
-  std::optional<int> dp_bw_long;
-  std::optional<int> dp_max_gap;
-  std::optional<int> rna_min_intron;
-  std::optional<int> rna_max_intron;
-  // RNA transcript strand (-u) as rna::StrandMode: 0 auto, 1 forward,
-  // 2 reverse, 3 none (no splice motif scored).
-  std::optional<int> rna_strand;
-  std::optional<std::string> rna_junction_bed;
-  std::optional<int> rna_junction_bonus;
-  // -p: on a DNA preset the credibility ratio of the -c lane's secondary
-  // records, on a splice preset the rival retention ratio.
-  std::optional<double> pri_ratio;
-  // RNA rival retention band (--rival-min-diff) and catalogue depth (-N + 1),
-  // which also sets the realization budget to one fewer.
-  std::optional<int> rna_rival_min_diff;
-  std::optional<int> rna_max_loci; // >= 1
-  // --vote-spacing, >= 0. RNA presets only.
-  std::optional<int> rna_vote_seed_spacing;
-  // -N on a DNA preset, minimap2's best_n: the cap on secondary alignments,
-  // >= 1.
-  std::optional<int> dna_secondary_max;
-  // --vote-ratio: admit vote peaks by ratio to the read's best vote, in
-  // [0,1]; 0 admits by count. DNA presets only.
-  std::optional<double> dna_vote_admission_ratio;
-  // --max-chain-occ: the dense chain's pool occurrence gate, >= 0; 0 is no
-  // gate. Unset, the vote's cap. DNA presets only.
-  std::optional<int> dna_pool_gate_occ;
-  // --q-occ-frac: the within-read repeat filter's fraction, in [0,1]; 0 is
-  // off. Every preset but the overlap ones.
-  std::optional<double> query_occ_frac;
-  // -e: minimap2's occ_dist (lr::kOccDist), >= 0; 0 is off. Every preset.
-  std::optional<int> occ_dist;
-  // --max-cands: the lane bound, the vote's peaks and the catalogue's
-  // candidates per strand, 1..64, or 1..16383 in the all-chains lane. DNA
-  // presets only.
-  std::optional<int> max_cands;
-  // --dual: whether an overlap preset prints a pair from both of its reads.
-  // Overlap presets only.
-  std::optional<bool> dual;
-};
-
+// `preset` is the settled one: typed, or the index's, or lr. user.preset is not read.
 struct ResolveRequest {
   std::string preset;
   IndexMetadata index;
@@ -612,8 +520,8 @@ namespace fa {
 namespace cpu {
 namespace options {
 
-// Throws std::invalid_argument on an unknown preset or occurrence policy, an
-// explicit k or s that contradicts a prebuilt index, or an invalid value.
+// Throws SettingError on an unknown preset, a value outside its limits, a setting the preset
+// does not read, a combination it refuses, or a k or s that is not the index's.
 ResolvedMapOptions resolve_options(const ResolveRequest &req);
 
 } // namespace options
@@ -651,11 +559,20 @@ PresetVoteDefaults preset_vote_defaults(std::string_view preset);
 struct PresetSeeding { int k; int syncmer_s; };
 PresetSeeding resolve_preset_seeding(std::string_view preset);
 
+// Notes for spell(), on what was asked for and does not happen: an index keeps its own k and s,
+// "" when they are the preset's; a junction file without a junction.
+std::string seeding_note(std::string_view preset, int k, int s);
+std::string no_junction_note(const std::string& path);
+
 // The stream's chunk in bases, at most -K: small beside -K, big enough to map longest first.
 inline constexpr std::int64_t kStreamChunkBp = 20'000'000;
 
-// Every accepted preset name, for error messages; the experimental ones last.
-std::string accepted_preset_names();
+// Every accepted preset name, the experimental ones last.
+std::vector<std::string_view> preset_names();
+
+// The refusal of an unknown preset, which lists `known` and names the one meant where minimap2
+// has the name or one is close.
+std::string unknown_preset_text(std::string_view preset, const std::vector<std::string_view>& known);
 
 } // namespace options
 } // namespace cpu

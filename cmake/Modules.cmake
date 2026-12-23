@@ -76,7 +76,9 @@ target_link_libraries(flashalign_rna PRIVATE
     flashalign_seed flashalign_vote fa_zlib)
 target_compile_definitions(flashalign_rna PRIVATE FLASHALIGN_BUILDING_RNA)
 
-add_library(flashalign_options STATIC csrc/options/options.cpp)
+add_library(flashalign_options STATIC
+    csrc/options/options.cpp
+    csrc/options/settings.cpp)
 flashalign_configure_internal_target(flashalign_options)
 target_link_libraries(flashalign_options PRIVATE
     flashalign_core flashalign_seed)

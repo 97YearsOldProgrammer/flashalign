@@ -340,13 +340,6 @@ struct LongOccIndexResolution {
 
 std::string long_occ_policy_name(LongOccPolicy policy);
 
-LongOccPolicy long_occ_policy_from_string(
-    const std::string& value,
-    LongOccPolicy fallback
-);
-
-bool long_occ_policy_string_valid(const std::string& value);
-
 // Inline: called per seed from vote/vote.h, through the two admission tests below.
 inline int effective_long_primary_occ_cap(
     const LongOccPolicyConfig& cfg

@@ -3,6 +3,7 @@
 
 #include "api/api.h" // preset_is_valid
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
@@ -12,7 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 /**** option_registry ****/
@@ -23,10 +26,11 @@ namespace {
 
 // Row fields, as in OptionSpec:
 //   { id, short, long, kind, tier, modes, metavar, section, help, study,
-//     stage }
+//     stage, setting }
 constexpr ValueKind kNone = ValueKind::None;
 constexpr ValueKind kInt = ValueKind::Int;
 constexpr ValueKind kPair = ValueKind::IntPair;
+constexpr ValueKind kSizePair = ValueKind::SizePair;
 constexpr ValueKind kSize = ValueKind::Size;
 constexpr ValueKind kStr = ValueKind::Str;
 
@@ -55,6 +59,26 @@ constexpr std::string_view HIDDEN = "";           // Dev rows render nowhere
 constexpr std::string_view STUDY_CLI_MANUAL =
     "documented in flashalign.1, not on the help screen";
 
+// The row of a setting. options/settings.cpp owns its spelling, its limits and
+// the presets that read it.
+OptionSpec setting_row(std::string_view name, ValueKind kind,
+                       std::string_view metavar, std::string_view section,
+                       std::string_view help,
+                       LaneStage stage = LaneStage::None, unsigned mode = A) {
+  const std::string_view option = fa::cpu::options::setting(name).option;
+  const bool letter = option.size() == 2;
+  return {OptionId::Setting, letter ? option[1] : '\0',
+          letter ? std::string_view() : option, kind, kStable, mode, metavar,
+          section, help, "", stage, name};
+}
+
+// A spelling of a setting that is on no help screen.
+OptionSpec hidden_setting_row(std::string_view name, std::string_view spelling,
+                              ValueKind kind) {
+  return {OptionId::Setting, '\0', spelling, kind, kDev, A, "", HIDDEN, "",
+          STUDY_CLI_MANUAL, LaneStage::None, name};
+}
+
 const std::vector<OptionSpec>& specs_table() {
   // clang-format off: preserve the hand-aligned option table.
     static const std::vector<OptionSpec> kSpecs = {
@@ -64,143 +88,115 @@ const std::vector<OptionSpec>& specs_table() {
         // fine chain's query gap, which the band does not raise; on an overlap
         // preset a chain link is also taken only within NUM on the query and
         // the target.
-        {OptionId::DpMaxGap, 'g', "", kSize, kStable, A,
-         "NUM", SEC_PLACEMENT,
-         "stop alignment elongation if there are no seeds in NUM-bp [5000]"},
+        setting_row("max_gap", kSize, "NUM", SEC_PLACEMENT,
+         "stop alignment elongation if there are no seeds in NUM-bp [5000]"),
         // minimap2's -r. On a DNA preset NUM1 bands the read-end extensions,
         // and NUM2 the gap fills and the dense (whole-query) chains. On a
         // splice preset NUM1 bands the fine chain and NUM2 only bounds NUM1.
-        {OptionId::DpBw, 'r', "", kPair, kStable, A,
-         "NUM[,NUM]", SEC_PLACEMENT,
-         "alignment bandwidth, and gap-fill and chaining bandwidth [500,20000]",
-         "", kBaseAlign},
+        setting_row("bw", kSizePair, "NUM[,NUM]", SEC_PLACEMENT,
+         "alignment bandwidth, and gap-fill and chaining bandwidth [500,20000]", kBaseAlign),
         // minimap2's -m. DNA presets only; the splice presets keep their own
         // chain floors.
-        {OptionId::MinChainScore, 'm', "", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "minimal chaining score (matching bases minus log gap penalty) [40]"},
-        {OptionId::PriRatio, 'p', "", kStr, kStable, A,
-         "FLOAT", SEC_PLACEMENT,
-         "min secondary-to-primary score ratio [0.8]", "", kSelection},
+        setting_row("min_chain_score", kInt, "INT", SEC_PLACEMENT,
+         "minimal chaining score (matching bases minus log gap penalty) [40]"),
+        setting_row("pri_ratio", kStr, "FLOAT", SEC_PLACEMENT,
+         "min secondary-to-primary score ratio [0.8]", kSelection),
         // As in minimap2: -N 5 keeps the best locus and at most five rivals,
         // and -N 0 is --secondary no. On a splice preset up to INT rivals are
         // realized; on a DNA preset both lanes retain at most INT secondary
         // alignments.
-        {OptionId::SpliceMaxLoci, 'N', "", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "retain at most INT secondary alignments [5]", "", kSelection},
-        {OptionId::MinSupport, '\0', "--min-support", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "minimal number of seeds on a vote peak [3]"},
+        setting_row("best_n", kInt, "INT", SEC_PLACEMENT,
+         "retain at most INT secondary alignments [5]", kSelection),
+        setting_row("min_support", kInt, "INT", SEC_PLACEMENT,
+         "minimal number of seeds on a vote peak [3]"),
         // Unset, the cap is max(the preset's cap, the index's mid-occurrence
         // quantile); 0 disables it and a positive value fixes it. Every
         // occurrence gate of the lane follows it.
-        {OptionId::MaxVoteOcc, '\0', "--max-vote-occ", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "max seed occurrences in voting [200]"},
+        setting_row("max_vote_occ", kInt, "INT", SEC_PLACEMENT,
+         "max seed occurrences in voting [200]"),
         // Keeps every vote peak within ratio R of the read's best vote; 0
         // admits by count instead. A float, so parsed from a string like -p.
         // DNA presets only.
-        {OptionId::VoteRatio, '\0', "--vote-ratio", kStr, kStable, A,
-         "FLOAT", SEC_PLACEMENT,
-         "min vote-to-best-vote ratio to keep a peak [0.25]"},
+        setting_row("vote_ratio", kStr, "FLOAT", SEC_PLACEMENT,
+         "min vote-to-best-vote ratio to keep a peak [0.25]"),
         // Drops seeds with more than N reference occurrences from the dense
         // chain's anchor pool, except the seeds the vote rescued. Unset, N is
         // the vote's cap; 0 is no gate. DNA presets only. Only this gate
         // bounds the pool; at 0 nothing does.
-        {OptionId::MaxChainOcc, '\0', "--max-chain-occ", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "max seed occurrences in chaining; 0 to disable, leaving repeats unbounded [200]"},
+        setting_row("max_chain_occ", kInt, "INT", SEC_PLACEMENT,
+         "max seed occurrences in chaining; 0 to disable, leaving repeats unbounded [200]"),
         // minimap2's --q-occ-frac: a read drops every seed key it holds more
         // times than the lane's occurrence cap (the chain cap on a DNA
         // preset, the vote cap on a splice preset) and in more than FLOAT of
         // its seeds. A float, so parsed from a string like -p. Every preset
         // but the overlap ones.
-        {OptionId::QOccFrac, '\0', "--q-occ-frac", kStr, kStable, A,
-         "FLOAT", SEC_PLACEMENT,
-         "drop a seed repeated in the read past the occurrence cap and FLOAT of its seeds; 0 to disable [0.01]"},
+        setting_row("q_occ_frac", kStr, "FLOAT", SEC_PLACEMENT,
+         "drop a seed repeated in the read past the occurrence cap and FLOAT of its seeds; 0 to disable [0.01]"),
         // minimap2's -e, occ_dist: each streak of the read's seeds over the
         // occurrence cap re-admits its rarest, one per INT bases of the
         // streak (minimap2's mm_seed_select), through every pool gate and,
         // on the splice presets, the vote. Every preset; lr, lr:hq and the
         // splice presets install 500, the others 0.
-        {OptionId::OccDist, 'e', "", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "sample a seed over the occurrence cap every INT bp; 0 to disable [500; experimental presets 0]"},
-        // NUM1 is the Python Config.max_query_seeds; above 128 a DNA preset
-        // keeps the 128-seed selection and fills it from the larger one
-        // (seed/seed.h). NUM2 is the catalogue's tile grid; a lone NUM1 keeps
+        setting_row("occ_dist", kInt, "INT", SEC_PLACEMENT,
+         "sample a seed over the occurrence cap every INT bp; 0 to disable [500; experimental presets 0]"),
+        // Above 128 seeds a DNA preset keeps the 128-seed selection and fills
+        // it from the larger one (seed/seed.h). NUM2 is the catalogue's tile grid; a lone NUM1 keeps
         // the preset's. DNA presets only; the splice presets take
         // --vote-spacing.
-        {OptionId::VoteSeeds, 'v', "", kPair, kStable, A,
-         "NUM[,NUM]", SEC_PLACEMENT,
-         "seeds per strand that vote (0 for all; at least --min-support), query tiles per read [128,128]"},
+        setting_row("vote_seeds", kPair, "NUM[,NUM]", SEC_PLACEMENT,
+         "seeds per strand that vote (0 for all; at least --min-support), query tiles per read [128,128]"),
         // A read of length L votes into bins of clamp(L / NUM2, NUM1,
         // --dw-max) reference bases. NUM1 alone keeps the preset's NUM2, and
         // NUM2 0 fixes the width at NUM1. The splice presets take NUM1 alone;
         // --dw-max is DNA only.
-        {OptionId::VoteDiagBinWidth, 'W', "", kPair, kStable, A,
-         "NUM[,NUM]", SEC_PLACEMENT,
-         "vote bin width in reference bases, read-length divisor that widens it [64,128]"},
-        {OptionId::VoteDiagWidthMax, '\0', "--dw-max", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "cap on the vote bin width [2048]"},
+        setting_row("vote_width", kPair, "NUM[,NUM]", SEC_PLACEMENT,
+         "vote bin width in reference bases, read-length divisor that widens it [64,128]"),
+        setting_row("dw_max", kInt, "INT", SEC_PLACEMENT,
+         "cap on the vote bin width [2048]"),
         // The lane bound, DNA presets only, 1..64: the vote's peaks and the
         // catalogue's candidates per strand. Unset, 16 under ratio admission
         // and 4 under count admission (--vote-ratio 0).
-        {OptionId::MaxCands, '\0', "--max-cands", kInt, kStable, A,
-         "INT", SEC_PLACEMENT,
-         "max placement candidates per strand [16]"},
+        setting_row("max_cands", kInt, "INT", SEC_PLACEMENT,
+         "max placement candidates per strand [16]"),
 
         // On lr and lr:hq -A -B -O -E -z --score-N set the DP row of the gap
         // fills between anchors; the read ends keep the preset's own row,
         // which also prices every path. On a splice or assembly preset they
         // set its one row. Defaults are lr's.
-        {OptionId::DpMatch, 'A', "", kInt, kStable, A,
-         "INT", SEC_ALIGN, "matching score [4]", "", kBaseAlign},
-        {OptionId::DpMismatch, 'B', "", kInt, kStable, A,
-         "INT", SEC_ALIGN,
-         "mismatch penalty (larger value for lower divergence) [8]", "", kBaseAlign},
-        {OptionId::DpGapOpen, 'O', "", kPair, kStable, A,
-         "INT[,INT]", SEC_ALIGN, "gap open penalty [8,48]", "", kBaseAlign},
-        {OptionId::DpGapExtend, 'E', "", kPair, kStable, A,
-         "INT[,INT]", SEC_ALIGN,
-         "gap extension penalty; a k-long gap costs min{O1+k*E1,O2+k*E2} [4,1]", "", kBaseAlign},
-        {OptionId::DpZdrop, 'z', "", kPair, kStable, A,
-         "INT[,INT]", SEC_ALIGN,
-         "Z-drop score and inversion Z-drop score [800,200]", "", kBaseAlign},
+        setting_row("match", kInt, "INT", SEC_ALIGN,
+         "matching score [4]", kBaseAlign),
+        setting_row("mismatch", kInt, "INT", SEC_ALIGN,
+         "mismatch penalty (larger value for lower divergence) [8]", kBaseAlign),
+        setting_row("gap_open", kPair, "INT[,INT]", SEC_ALIGN,
+         "gap open penalty [8,48]", kBaseAlign),
+        setting_row("gap_extend", kPair, "INT[,INT]", SEC_ALIGN,
+         "gap extension penalty; a k-long gap costs min{O1+k*E1,O2+k*E2} [4,1]", kBaseAlign),
+        setting_row("zdrop", kPair, "INT[,INT]", SEC_ALIGN,
+         "Z-drop score and inversion Z-drop score [800,200]", kBaseAlign),
         // minimap2's -s. RNA prints a supplementary piece only when its DP
         // maximum reaches it; a primary below it keeps its placement. DNA uses it as
         // the per-record emission floor when a CIGAR is realized, as
         // minimap2's mm_filter_regs; map-only ignores it.
-        {OptionId::DpMinScore, 'S', "", kInt, kStable, A,
-         "INT", SEC_ALIGN,
-         "minimal peak DP alignment score [80]", "", kBaseAlign},
-        {OptionId::DpScoreN, '\0', "--score-N", kInt, kStable, A,
-         "INT", SEC_ALIGN, "penalty of a mismatch involving ambiguous bases [2]", "", kBaseAlign},
-        {OptionId::DpEndBonus, '\0', "--end-bonus", kInt, kStable, A,
-         "INT", SEC_ALIGN,
-         "score bonus when alignment extends to the end of the query sequence [-1]", "", kBaseAlign},
+        setting_row("min_dp_score", kInt, "INT", SEC_ALIGN,
+         "minimal peak DP alignment score [80]", kBaseAlign),
+        setting_row("score_N", kInt, "INT", SEC_ALIGN,
+         "penalty of a mismatch involving ambiguous bases [2]", kBaseAlign),
+        setting_row("end_bonus", kInt, "INT", SEC_ALIGN,
+         "score bonus when alignment extends to the end of the query sequence [-1]", kBaseAlign),
 
         // As minimap2's -G, it also sets both -r values; between -G and -r
         // the later typed wins.
-        {OptionId::MaxIntron, 'G', "", kSize, kStable, A,
-         "NUM", SEC_SPLICE,
-         "max intron length (effective with -xsplice; changing -r) [200k]"},
-        {OptionId::SpliceStrand, 'u', "", kStr, kStable, A,
-         "CHAR", SEC_SPLICE,
-         "how to find GT-AG. f:transcript strand, b:both strands, r:reverse strand, n:don't match GT-AG [b]"},
-        {OptionId::RnaJunctionBed, '\0', "--junc-bed", kStr,
-         kStable, A, "FILE", SEC_SPLICE,
-         "junctions to prefer during base alignment []"},
-        {OptionId::RnaJunctionBonus, '\0', "--junc-bonus", kInt,
-         kStable, A, "INT", SEC_SPLICE,
-         "score bonus for a splice donor or acceptor found in annotation [9]"},
+        setting_row("max_intron_len", kSize, "NUM", SEC_SPLICE,
+         "max intron length (effective with -xsplice; changing -r) [200k]"),
+        setting_row("splice_strand", kStr, "CHAR", SEC_SPLICE,
+         "how to find GT-AG. f:transcript strand, b:both strands, r:reverse strand, n:don't match GT-AG [b]"),
+        setting_row("junc_bed", kStr, "FILE", SEC_SPLICE,
+         "junctions to prefer during base alignment []"),
+        setting_row("junc_bonus", kInt, "INT", SEC_SPLICE,
+         "score bonus for a splice donor or acceptor found in annotation [9]"),
         // A read of length L votes max(128, ceil(L / INT)) seeds per strand.
-        // The Python Config.vote_seed_spacing.
-        {OptionId::VoteSpacing, '\0', "--vote-spacing", kInt, kStable, A,
-         "INT", SEC_SPLICE,
-         "one vote seed per INT query bases, at least 128 per strand; 0 for a fixed 128 [8; splice:hq 16]"},
+        setting_row("vote_spacing", kInt, "INT", SEC_SPLICE,
+         "one vote seed per INT query bases, at least 128 per strand; 0 for a fixed 128 [8; splice:hq 16]"),
 
         {OptionId::Output,   'o', "--output", kStr, kStable, A,
          "FILE", SEC_IO, "output alignments to FILE [stdout]"},
@@ -283,16 +279,12 @@ const std::vector<OptionSpec>& specs_table() {
         {OptionId::IoStaging, '\0', "--io-staging", kInt, kDev, A,
          "", HIDDEN, "", STUDY_CLI_MANUAL},
         // minimap2's long forms of -G, -S (its -s) and -m.
-        {OptionId::MaxIntron, '\0', "--max-intron-len", kSize, kDev, A,
-         "", HIDDEN, "", STUDY_CLI_MANUAL},
-        {OptionId::DpMinScore, '\0', "--min-dp-score", kInt, kDev, A,
-         "", HIDDEN, "", STUDY_CLI_MANUAL},
-        {OptionId::MinChainScore, '\0', "--min-chain-score", kInt, kDev, A,
-         "", HIDDEN, "", STUDY_CLI_MANUAL},
+        hidden_setting_row("max_intron_len", "--max-intron-len", kSize),
+        hidden_setting_row("min_dp_score", "--min-dp-score", kInt),
+        hidden_setting_row("min_chain_score", "--min-chain-score", kInt),
         // RNA presets only: --rival-min-diff INT [30], the absolute retention
         // band beside -p.
-        {OptionId::SpliceRivalMinDiff, '\0', "--rival-min-diff", kInt, kDev,
-         A, "", HIDDEN, "", STUDY_CLI_MANUAL},
+        hidden_setting_row("rival_min_diff", "--rival-min-diff", kInt),
 
         // index, shown by --help
         {OptionId::Preset, 'x', "--preset", kStr, kStable, I,
@@ -308,10 +300,11 @@ const std::vector<OptionSpec>& specs_table() {
          "  asm20      experimental: assembly vs reference, several % divergence        [-k21 -s9]\n"
          "  ava-ont    experimental: all-vs-all overlap of noisy long reads (Nanopore)  [-k17 -s9]\n"
          "  ava-hifi   experimental: all-vs-all overlap of accurate long reads (HiFi)   [-k21 -s5]"},
-        {OptionId::K, 'k', "", kInt, kStable, I,
-         "INT", SEC_IOPT, "k-mer size (no larger than 23) [21]"},
-        {OptionId::SyncmerS, 's', "", kInt, kStable, I,
-         "INT", SEC_IOPT, "closed-syncmer s-mer size [9]"},
+        // Unlike minimap2, where -s is the minimum DP score.
+        setting_row("k", kInt, "INT", SEC_IOPT,
+         "k-mer size (no larger than 23) [21]", LaneStage::None, I),
+        setting_row("s", kInt, "INT", SEC_IOPT,
+         "closed-syncmer s-mer size [9]", LaneStage::None, I),
         {OptionId::IndexBatchBp, 'I', "", kSize, kStable, I,
          "NUM", SEC_IOPT,
          "split index for every ~NUM input bases [no split]"},
@@ -605,13 +598,57 @@ int parse_int_size(const std::string& value, const std::string& name) {
     return static_cast<int>(size);
 }
 
-// A real ratio in [0,1], for -p, --vote-ratio and --q-occ-frac.
-double parse_ratio(const std::string& value, const std::string& name) {
+double parse_number(const std::string& value, const std::string& name) {
     char* end = nullptr;
     const double parsed = std::strtod(value.c_str(), &end);
-    if (end == value.c_str() || *end != '\0' || !(parsed >= 0.0) || parsed > 1.0)
-        throw UsageError("invalid ratio for " + name + ": " + value);
+    if (end == value.c_str() || *end != '\0')
+        throw UsageError("invalid number for " + name + ": " + value);
     return parsed;
+}
+
+// The option's value into the setting it holds, or, for NUM1[,NUM2], into the
+// two: a lone NUM1 leaves the second alone. Each value is checked against its
+// limits, and a refusal names the spelling the user typed.
+void store_setting(fa::cpu::api::UserOverrides& settings, const OptionSpec& spec,
+                   const std::string& arg, const std::string& value) {
+    using namespace fa::cpu::options;
+    std::vector<const Setting*> held;
+    const std::string_view option = setting(spec.setting).option;
+    for (const Setting& row : setting_table())
+        if (row.option == option) held.push_back(&row);
+    const bool sizes =
+        spec.kind == ValueKind::Size || spec.kind == ValueKind::SizePair;
+    const std::size_t comma =
+        held.size() > 1 ? value.find(',') : std::string::npos;
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        if (i > 0 && comma == std::string::npos) break;
+        const std::string text =
+            i == 0 ? value.substr(0, comma) : value.substr(comma + 1);
+        std::visit([&](auto member) {
+            using Field = std::decay_t<decltype(settings.*member)>;
+            if constexpr (std::is_same_v<Field, std::optional<int>>)
+                settings.*member =
+                    sizes ? parse_int_size(text, arg) : parse_int(text, arg);
+            else if constexpr (std::is_same_v<Field, std::optional<double>>)
+                settings.*member = parse_number(text, arg);
+            else if constexpr (std::is_same_v<Field, std::optional<std::string>>)
+                settings.*member = text;
+            else if constexpr (std::is_same_v<Field,
+                                              std::optional<std::pair<int, int>>>)
+                settings.*member = parse_int_pair(text, arg);
+            else
+                throw UsageError(arg + " takes no value");
+        }, held[i]->member);
+        try {
+            check_limits(*held[i], settings);
+        } catch (const SettingError& e) {
+            std::string message = spell(e.text(), Voice::Option);
+            if (const std::size_t at = message.find(option);
+                at != std::string::npos)
+                message.replace(at, option.size(), arg);
+            throw UsageError(message);
+        }
+    }
 }
 
 }  // namespace
@@ -619,8 +656,8 @@ double parse_ratio(const std::string& value, const std::string& name) {
 }  // namespace fa::cpu::cli
 
 /**** minimap2_hints ****/
-// minimap2 spellings and preset names this tool does not take, and the hint each
-// refusal carries.
+// minimap2 spellings this tool does not take, and the hint each refusal carries.
+// Its preset names are in options/options.cpp.
 
 namespace fa::cpu::cli {
 
@@ -689,24 +726,16 @@ constexpr Minimap2Hint kAlignHints[] = {
     {"-n", "FlashAlign has no such option"},
 };
 
-// minimap2 preset names (-x) this tool does not take.
-constexpr Minimap2Hint kPresetHints[] = {
-    {"map-ont", "minimap2's map-ont is -x lr here"},
-    {"map-hifi", "minimap2's map-hifi is -x lr:hq here"},
-    {"map-ccs", "minimap2's map-ccs is -x lr:hq here"},
-    {"cdna", "minimap2's cdna is -x splice here"},
-    {"ava-pb", "minimap2's ava-pb overlaps PacBio CLR reads, which have no "
-               "preset here; -x ava-hifi overlaps HiFi reads"},
-};
-
 constexpr Minimap2Hint kIndexHints[] = {
     {"-w", "seeds are closed syncmers: -k and -s set their density"},
     {"-d", "the output is the second operand: flashalign index ref.fa out.faix"},
 };
 
-// "; <hint>" when minimap2 has the spelling, else "". A long spelling may
-// carry its value (--splice-flank=no).
-std::string minimap2_hint(std::string_view token, unsigned mode) {
+// What to type in place of an unknown option, as "; <hint>", else "": the option
+// here where minimap2 has the spelling or it is a setting's Python name, else a
+// long option much like it. A long spelling may carry its value
+// (--splice-flank=no).
+std::string unknown_option_hint(std::string_view token, unsigned mode) {
     const std::string_view spelling = token.substr(0, token.find('='));
     if (mode == ModeAlign) {
         for (const Minimap2Hint& h : kAlignHints)
@@ -715,16 +744,28 @@ std::string minimap2_hint(std::string_view token, unsigned mode) {
         for (const Minimap2Hint& h : kIndexHints)
             if (h.spelling == spelling) return "; " + std::string(h.hint);
     }
-    return {};
+    if (spelling.size() < 4 || spelling.substr(0, 2) != "--") return {};
+    std::string name(spelling.substr(2));
+    std::replace(name.begin(), name.end(), '-', '_');
+    for (const fa::cpu::options::Setting& row : fa::cpu::options::setting_table())
+        if (row.name == name && find_option_spec(row.option, mode) != nullptr)
+            return "; that is " + std::string(row.option) + " here";
+    std::vector<std::string_view> spellings;
+    for (const OptionSpec& spec : option_specs())
+        if ((spec.modes & mode) && !spec.long_name.empty())
+            spellings.push_back(spec.long_name.substr(2));
+    const std::string_view near =
+        fa::cpu::options::closest(spelling.substr(2), spellings);
+    return near.empty() ? "" : "; did you mean --" + std::string(near) + "?";
 }
 
-// The refusal of an unknown -x, with its hint when minimap2 has the name.
-std::string preset_refusal(const std::string& preset) {
-    std::string message =
-        "-x preset must be one of: " + fa::cpu::api::accepted_preset_names();
-    for (const Minimap2Hint& h : kPresetHints)
-        if (h.spelling == preset) message += "; " + std::string(h.hint);
-    return message;
+// Throws the refusal of an unknown -x.
+void check_preset(const std::string& preset) {
+    if (fa::cpu::api::preset_is_valid(preset)) return;
+    throw UsageError(fa::cpu::options::spell(
+        fa::cpu::options::unknown_preset_text(preset,
+                                              fa::cpu::options::preset_names()),
+        fa::cpu::options::Voice::Option));
 }
 
 }  // namespace
@@ -788,7 +829,7 @@ TokenStream expand_short_bundles(
             if (spec == nullptr) {
                 throw UsageError(
                     "unknown " + verb + " option: " + letter + " (in " + arg +
-                    ")" + minimap2_hint(letter, mode));
+                    ")" + unknown_option_hint(letter, mode));
             }
             out.push(letter, false);
             if (spec->kind == ValueKind::None) continue;
@@ -862,16 +903,6 @@ namespace fa::cpu::cli {
 
 namespace {
 
-void check_max_cands_range(const AlignOptions& opt) {
-    if (!opt.max_cands) return;
-    const int ceiling = fa::cpu::api::is_overlap_preset(opt.preset)
-                            ? ::fa::cpu::voting::kAllChainsLaneBound
-                            : ::fa::cpu::voting::kMaxCatalogueLaneBound;
-    if (*opt.max_cands < 1 || *opt.max_cands > ceiling)
-        throw UsageError("--max-cands must be within [1," +
-                         std::to_string(ceiling) + "]");
-}
-
 // A stage's refusal, checked in this order. {preset} is the preset, {options}
 // every spelling of the stage and {is} "is" or "are" to agree with them.
 struct StageRefusal {
@@ -905,18 +936,18 @@ void replace_all(std::string& text, std::string_view key,
 // of `preset` does not run, or none. Every option of that stage is named, in
 // registry order.
 std::optional<std::string> option_stage_refusal(
-    const std::set<OptionId>& given, const std::string& preset) {
+    const std::set<OptionKey>& given, const std::string& preset) {
     for (const StageRefusal& refusal : kStageRefusals) {
         if (fa::cpu::api::lane_runs_stage(refusal.stage, preset)) continue;
         // One spelling per option, the short one where there is one.
-        std::set<OptionId> listed;
+        std::set<OptionKey> listed;
         std::vector<std::string> spellings;
         bool was_given = false;
         for (const OptionSpec& spec : option_specs()) {
             if (spec.stage != refusal.stage || !(spec.modes & ModeAlign) ||
-                !listed.insert(spec.id).second)
+                !listed.insert(spec.key()).second)
                 continue;
-            was_given = was_given || given.count(spec.id) != 0;
+            was_given = was_given || given.count(spec.key()) != 0;
             spellings.push_back(spec.short_name != '\0'
                                     ? std::string{'-', spec.short_name}
                                     : std::string(spec.long_name));
@@ -938,82 +969,45 @@ std::optional<std::string> option_stage_refusal(
 
 }  // namespace
 
-// Options valid with one kind of preset only. options/options.cpp repeats
-// most of them for the API. Running it twice changes nothing.
-void settle_preset_options(AlignOptions& opt) {
-    check_max_cands_range(opt);
-    const bool rna = opt.preset == "splice" || opt.preset == "splice:hq";
-    // RNA presets have no adaptive vote-width model; -W NUM1 still sets their
-    // fixed width.
-    if (rna && (opt.vote_diag_slope_den || opt.vote_diag_width_max)) {
-        throw UsageError("-W's read-length divisor and --dw-max are valid "
-                         "only with a DNA preset");
+fa::cpu::api::ResolvedOptions resolve_typed(
+    const std::string& preset, const fa::cpu::api::UserOverrides& typed) {
+    fa::cpu::api::ResolveRequest request;
+    request.preset = preset;
+    request.user = typed;
+    try {
+        return fa::cpu::api::resolve_options(request).resolved();
+    } catch (const fa::cpu::options::SettingError& e) {
+        throw UsageError(fa::cpu::options::spell(
+            e.text(), fa::cpu::options::Voice::Option));
     }
-    if (rna && opt.dna_vote_admission_ratio) {
-        throw UsageError("--vote-ratio is valid only with a DNA preset");
-    }
-    if (rna && opt.min_chain_score)
-        throw UsageError("-m is valid only with a DNA preset");
-    if (rna && opt.max_cands)
-        throw UsageError("--max-cands is valid only with a DNA preset");
-    if (rna && opt.vote_seeds)
-        throw UsageError("-v is valid only with a DNA preset; the splice "
-                         "presets take --vote-spacing");
-    // Fewer voters than a peak needs map almost nothing; minimap2's -v, its
-    // verbosity, is a common way to get here.
-    if (!rna && opt.vote_seeds && *opt.vote_seeds > 0) {
-        const auto vote = fa::cpu::api::preset_vote_defaults(opt.preset);
-        const int support = opt.min_support.value_or(vote.min_support);
-        if (*opt.vote_seeds < support) {
-            const std::string v = std::to_string(*opt.vote_seeds);
-            const std::string s = std::to_string(support);
-            throw UsageError(
-                "-v " + v + ": a vote peak needs --min-support " + s +
-                " seeds, but only " + v + " per strand would vote, so "
-                "almost no read would map; give -v " + s + " or more "
-                "(default " + std::to_string(vote.vote_seeds) +
-                "; 0 votes with every seed) or a lower --min-support. "
-                "minimap2's -v is its verbosity level: here that is --quiet");
-        }
-    }
-    if (!rna && opt.vote_spacing)
-        throw UsageError("--vote-spacing is valid only with an RNA preset");
+}
+
+// What the preset decides, once it is settled: the stages it runs, then the
+// typed settings, which the resolver judges for the API as well.
+void settle_preset_options(const AlignOptions& opt) {
     if (const auto refusal =
             option_stage_refusal(opt.given_options, opt.preset))
         throw UsageError(*refusal);
-    if (!rna) {
-        if (opt.max_intron) {
-            throw UsageError(
-                "-G is valid only with splice or splice:hq");
-        }
-        if (opt.splice_strand) {
-            throw UsageError(
-                "-u is valid only with splice or splice:hq");
-        }
-        if (opt.rna_junction_bed)
-            throw UsageError(
-                "--junc-bed is valid only with splice or splice:hq");
-        if (opt.rna_junction_bonus)
-            throw UsageError(
-                "--junc-bonus is valid only with splice or splice:hq");
-        if (opt.rna_rival_min_diff)
-          throw UsageError(
-              "--rival-min-diff is valid only with splice or splice:hq");
-        // -N n is minimap2's best_n, whatever --secondary says.
-        if (opt.rna_max_loci)
-          opt.dna_secondary_max = *opt.rna_max_loci - 1;
-        opt.rna_max_loci.reset();
-    }
-    if (opt.max_intron && *opt.max_intron <= 0) {
-        throw UsageError("-G must be > 0");
-    }
-    if (opt.rna_junction_bonus &&
-        (*opt.rna_junction_bonus < 0 || *opt.rna_junction_bonus > 127))
-        throw UsageError("--junc-bonus must be within [0,127]");
-    if (opt.rna_rival_min_diff && *opt.rna_rival_min_diff < 0)
-        throw UsageError("--rival-min-diff must be >= 0");
-    if (opt.rna_max_loci && *opt.rna_max_loci < 1)
-        throw UsageError("-N must be >= 1");
+    fa::cpu::api::UserOverrides typed = opt.settings;
+    typed.cigar = opt.format == "sam" || opt.paf_cigar;
+    const auto resolved = resolve_typed(opt.preset, typed);
+    // Fewer voters than a peak needs map almost nothing; minimap2's -v, its
+    // verbosity, is a common way to get here. A splice preset's voters grow
+    // with the read.
+    const int voters = resolved.common.max_query_seeds_per_strand;
+    const int support = resolved.common.min_support;
+    if (resolved.is_rna() || voters == 0 || voters >= support) return;
+    const auto preset = fa::cpu::api::preset_vote_defaults(opt.preset);
+    const std::string need = std::to_string(support);
+    throw UsageError(
+        "a vote peak needs --min-support " + need + " seeds, but only " +
+        std::to_string(voters) + " per strand vote (-v), so almost no read would "
+        "map; give -v " + need + " or more (default " +
+        std::to_string(preset.vote_seeds) + "; 0 votes with every seed) or a "
+        "lower --min-support (default " + std::to_string(preset.min_support) + ")" +
+        (typed.vote_seeds
+             ? ". minimap2's -v is its verbosity level: here that is --quiet"
+             : ""));
 }
 
 }  // namespace fa::cpu::cli
@@ -1044,14 +1038,15 @@ void dispatch_align_option(AlignOptions& opt, bool& secondary_off_by_n,
             throw UsageError(
                 "--cs expects 'short' or 'long' (got '" + form + "')");
           }
-          opt.cs = form;
+          opt.settings.cs = form == "long" ? fa::cpu::options::CsMode::Long
+                                           : fa::cpu::options::CsMode::Short;
           break;
         }
         case OptionId::Md:
-          opt.emit_md = true;
+          opt.settings.MD = true;
           break;
         case OptionId::Eqx:
-          opt.emit_eqx = true;
+          opt.settings.eqx = true;
           break;
         case OptionId::NoHeader:   opt.no_header = true; break;
         case OptionId::SamHitOnly: opt.sam_hit_only = true; break;
@@ -1072,185 +1067,47 @@ void dispatch_align_option(AlignOptions& opt, bool& secondary_off_by_n,
             break;
         case OptionId::Stats:      opt.stats = true; break;
         case OptionId::ShowConfig: opt.show_config = true; break;
-        case OptionId::Threads:    opt.threads = parse_int(val, arg); break;
+        case OptionId::Threads:    opt.settings.threads = parse_int(val, arg); break;
         case OptionId::BatchBp:    opt.batch_bp = parse_size(val, arg); break;
         case OptionId::IoStaging:  opt.io_staging_mib = parse_int(val, arg); break;
         case OptionId::Progress:   opt.progress = true; break;
         case OptionId::Quiet:      opt.quiet = true; break;
-        case OptionId::VoteRatio:
-            opt.dna_vote_admission_ratio = parse_ratio(val, arg);
-            break;
-        case OptionId::MaxChainOcc:
-            opt.max_chain_occ = parse_int(val, arg);
-            break;
-        case OptionId::QOccFrac:
-            opt.q_occ_frac = parse_ratio(val, arg);
-            break;
-        case OptionId::OccDist:
-            opt.occ_dist = parse_int(val, arg);
-            break;
-        case OptionId::MinSupport:    opt.min_support = parse_int(val, arg); break;
-        // A lone NUM1 leaves the tiles alone, as -r leaves its NUM2.
-        case OptionId::VoteSeeds: {
-            const auto comma = val.find(',');
-            const int seeds = parse_int(
-                comma == std::string::npos ? val : val.substr(0, comma), arg);
-            if (seeds < 0)
-                throw UsageError("-v: seeds per strand must be >= 0 (got " +
-                                 std::to_string(seeds) + ")");
-            opt.vote_seeds = seeds;
-            if (comma != std::string::npos) {
-                const int tiles = parse_int(val.substr(comma + 1), arg);
-                if (tiles < 1 || tiles > fa::cpu::voting::kMaxQueryTiles)
-                    throw UsageError(
-                        "-v: query tiles per read must be within 1.." +
-                        std::to_string(fa::cpu::voting::kMaxQueryTiles) +
-                        " (got " + std::to_string(tiles) + ")");
-                opt.query_tiles = tiles;
-            }
-            break;
-        }
-        case OptionId::VoteSpacing:
-            opt.vote_spacing = parse_int(val, arg);
-            if (*opt.vote_spacing < 0)
-                throw UsageError("--vote-spacing must be >= 0");
-            break;
-        // Its range depends on the lane (check_max_cands_range).
-        case OptionId::MaxCands:
-            opt.max_cands = parse_int(val, arg);
-            break;
-        case OptionId::MinChainScore:
-            opt.min_chain_score = parse_int(val, arg);
-            if (*opt.min_chain_score < 1)
-                throw UsageError("-m must be at least 1");
-            break;
-        case OptionId::DpMatch:    opt.dp_match = parse_int(val, arg); break;
-        case OptionId::DpMismatch: opt.dp_mismatch = parse_int(val, arg); break;
-        case OptionId::DpGapOpen: {
-            const auto p = parse_int_pair(val, arg);
-            opt.dp_gap_open1 = p.first;
-            opt.dp_gap_open2 = p.second;
-            break;
-        }
-        case OptionId::DpGapExtend: {
-            const auto p = parse_int_pair(val, arg);
-            opt.dp_gap_extend1 = p.first;
-            opt.dp_gap_extend2 = p.second;
-            break;
-        }
-        case OptionId::DpZdrop: {
-            // The second value is the inversion Z-drop; a lone value sets
-            // it too, as in minimap2 (options/options.cpp).
-            const auto comma = val.find(',');
-            opt.dp_zdrop = parse_int(
-                comma == std::string::npos ? val : val.substr(0, comma), arg);
-            if (comma != std::string::npos)
-                opt.dp_zdrop_inv = parse_int(val.substr(comma + 1), arg);
-            else
-                opt.dp_zdrop_inv.reset();
-            break;
-        }
-        case OptionId::DpScoreN:   opt.dp_score_n = parse_int(val, arg); break;
-        case OptionId::DpEndBonus: opt.dp_end_bonus = parse_int(val, arg); break;
-        case OptionId::DpMinScore: opt.dp_min_score = parse_int(val, arg); break;
-        case OptionId::DpBw: {
-            // Sizes ("20k"), and a lone value leaves the long-join
-            // bandwidth at its default, as in minimap2.
-            const auto comma = val.find(',');
-            opt.dp_bw = parse_int_size(
-                comma == std::string::npos ? val : val.substr(0, comma), arg);
-            if (comma != std::string::npos) {
-                opt.dp_bw_long = parse_int_size(val.substr(comma + 1), arg);
-            }
-            break;
-        }
-        // -g is a size ("10k"), as in minimap2.
-        case OptionId::DpMaxGap: {
-            const int gap = parse_int_size(val, arg);
-            if (gap <= 0) throw UsageError("-g must be > 0");
-            opt.dp_max_gap = gap;
-            break;
-        }
         case OptionId::Secondary:
         case OptionId::Dual:
             // Taken by parse_align_args before the dispatch.
             break;
-        case OptionId::MaxVoteOcc:    opt.max_vote_occ = parse_int(val, arg); break;
-        // A lone NUM1 leaves the divisor alone, as -r leaves its NUM2.
-        case OptionId::VoteDiagBinWidth: {
-            const auto comma = val.find(',');
-            const int width = parse_int(
-                comma == std::string::npos ? val : val.substr(0, comma), arg);
-            if (width <= 0)
-                throw UsageError("-W: the bin width must be > 0 (got " +
-                                 std::to_string(width) + ")");
-            opt.vote_diag_bin_width = width;
-            if (comma != std::string::npos) {
-                const int den = parse_int(val.substr(comma + 1), arg);
-                if (den < 0)
-                    throw UsageError(
-                        "-W: the read-length divisor must be >= 0 (got " +
-                        std::to_string(den) + ")");
-                opt.vote_diag_slope_den = den;
+        case OptionId::Setting: {
+            fa::cpu::api::UserOverrides& settings = opt.settings;
+            const std::optional<int> best_n = settings.best_n;
+            store_setting(settings, *spec, arg, val);
+            // -N 0 keeps the loci and turns secondary output off, as minimap2
+            // rewrites it to --secondary=no.
+            if (spec->setting == "best_n") {
+                secondary_off_by_n = *settings.best_n == 0;
+                if (secondary_off_by_n) settings.best_n = best_n;
+            }
+            // A lone -z sets the inversion Z-drop too, as in minimap2.
+            if (spec->setting == "zdrop" && val.find(',') == std::string::npos)
+                settings.zdrop_inv = settings.zdrop;
+            // -G sets both -r values, so a -r typed before it is dropped and
+            // only a later one applies.
+            if (spec->setting == "max_intron_len") {
+                settings.bw.reset();
+                settings.bw_long.reset();
             }
             break;
         }
-        case OptionId::VoteDiagWidthMax: {
-            const int width_max = parse_int(val, arg);
-            if (width_max <= 0) {
-                throw UsageError(
-                    arg + " must be > 0 (got " +
-                    std::to_string(width_max) + ")");
-            }
-            opt.vote_diag_width_max = width_max;
-            break;
-        }
-        // -G is a size ("200k"), as in minimap2. It also sets both -r
-        // values (options/options.cpp), so a -r typed before it is
-        // dropped and only a later one applies.
-        case OptionId::MaxIntron:
-            opt.max_intron = parse_int_size(val, arg);
-            opt.dp_bw.reset();
-            opt.dp_bw_long.reset();
-            break;
-        case OptionId::RnaJunctionBed:
-            opt.rna_junction_bed = val;
-            break;
-        case OptionId::RnaJunctionBonus:
-            opt.rna_junction_bonus = parse_int(val, arg);
-            break;
-        case OptionId::PriRatio:
-            opt.pri_ratio = parse_ratio(val, arg);
-            break;
-        case OptionId::SpliceRivalMinDiff:
-            opt.rna_rival_min_diff = parse_int(val, arg);
-            break;
-        // minimap2's -N counts secondaries, one fewer than the loci kept.
-        // -N 0 keeps the loci and turns secondary output off, as minimap2
-        // rewrites it to --secondary=no.
-        case OptionId::SpliceMaxLoci: {
-            const int n = parse_int(val, arg);
-            if (n < 0)
-                throw UsageError("-N must be >= 0");
-            if (n == std::numeric_limits<int>::max())
-                throw UsageError(
-                    "integer out of range for " + arg + ": " + val);
-            secondary_off_by_n = n == 0;
-            if (n > 0) opt.rna_max_loci = n + 1;
-            break;
-        }
-        // minimap2's letters, stored as the words rna::parse_strand_mode
-        // reads.
-        case OptionId::SpliceStrand:
-            if (val == "f")      opt.splice_strand = "forward";
-            else if (val == "b") opt.splice_strand = "auto";
-            else if (val == "r") opt.splice_strand = "reverse";
-            else if (val == "n") opt.splice_strand = "none";
-            else throw UsageError(
-                "-u must be f (forward), b (both/auto), r (reverse) "
-                "or n (no splice motif)");
-            break;
+        default:
+            // Unreachable: the align mode admits only the ids above.
+            throw UsageError("unknown align option: " + arg);
     }
+}
+
+// 0, which is one thread per CPU to the API, is refused here as in minimap2.
+void check_threads(const fa::cpu::api::UserOverrides& settings) {
+    if (settings.threads && *settings.threads < 1)
+        throw UsageError("-t must be 1 or more, got " +
+                         std::to_string(*settings.threads));
 }
 
 // After the full parse, so argument order does not matter: the operands, the
@@ -1267,9 +1124,7 @@ void settle_align_options(AlignOptions& opt, bool secondary_off_by_n,
     if (opt.batch_bp <= 0) {
         throw UsageError("--batch-bp must be positive");
     }
-    if (opt.threads && *opt.threads < 1) {
-        throw UsageError("-t must be at least 1");
-    }
+    check_threads(opt.settings);
     // 0 is the auto scale; a smaller ceiling would make the decoder thrash.
     if (opt.io_staging_mib != 0 && opt.io_staging_mib < 64) {
         throw UsageError(
@@ -1281,26 +1136,12 @@ void settle_align_options(AlignOptions& opt, bool secondary_off_by_n,
         opt.target_path = positional[0];
         opt.reads_paths.assign(positional.begin() + 1, positional.end());
     }
-    if (!fa::cpu::api::preset_is_valid(opt.preset)) {
-        throw UsageError(preset_refusal(opt.preset));
-    }
+    check_preset(opt.preset);
     if (secondary_off_by_n)
         opt.output_secondary = false;
     // --cs and --MD imply a CIGAR, as minimap2's --cs does.
-    if (!opt.cs.empty() || opt.emit_md)
+    if (opt.settings.cs || opt.settings.MD)
       opt.paf_cigar = true;
-    // The preset checks for --max-chain-occ and --q-occ-frac are in
-    // options/options.cpp.
-    if (opt.max_chain_occ && *opt.max_chain_occ < 0)
-        throw UsageError("--max-chain-occ must be >= 0");
-    if (opt.occ_dist && *opt.occ_dist < 0)
-        throw UsageError("-e must be >= 0");
-    if (opt.max_vote_occ && *opt.max_vote_occ < 0)
-        throw UsageError("--max-vote-occ must be >= 0");
-    if (opt.min_support && *opt.min_support < 0)
-        throw UsageError("--min-support must be >= 0");
-    if (opt.dp_min_score && *opt.dp_min_score < 0)
-        throw UsageError("-S must be >= 0");
     // Without -x the index or the default sets the preset: cli/align.cpp
     // runs these once it is settled.
     if (opt.preset_source != "builtin")
@@ -1339,13 +1180,13 @@ AlignOptions parse_align_args(int argc, char** argv, int start) {
         if (spec == nullptr) {
             if (arg.size() > 1 && arg[0] == '-') {
                 throw UsageError("unknown align option: " + arg +
-                                 minimap2_hint(arg, ModeAlign));
+                                 unknown_option_hint(arg, ModeAlign));
             }
             // A bare "-" is the stdin marker, not an option -> positional.
             positional.push_back(arg);
             continue;
         }
-        opt.given_options.insert(spec->id);
+        opt.given_options.insert(spec->key());
         const std::string val = option_value(i, ts, *spec, tok, ModeAlign);
         if (spec->id == OptionId::Secondary) {
             if (val != "yes" && val != "no")
@@ -1356,7 +1197,7 @@ AlignOptions parse_align_args(int argc, char** argv, int start) {
         if (spec->id == OptionId::Dual) {
             if (val != "yes" && val != "no")
                 throw UsageError("--dual must be yes or no");
-            opt.dual = val == "yes";
+            opt.settings.dual = val == "yes";
             continue;
         }
         dispatch_align_option(opt, secondary_off_by_n, tok.spelling,
@@ -1388,7 +1229,7 @@ IndexOptions parse_index_args(int argc, char** argv, int start) {
             // A bare "-" is stdin.
             if (arg.size() > 1 && arg[0] == '-') {
                 throw UsageError("unknown index option: " + arg +
-                                 minimap2_hint(arg, ModeIndex));
+                                 unknown_option_hint(arg, ModeIndex));
             }
             positional.push_back(arg);
             continue;
@@ -1399,11 +1240,13 @@ IndexOptions parse_index_args(int argc, char** argv, int start) {
             case OptionId::Help:
                 print_index_help(std::cout);
                 std::exit(0);
-            case OptionId::K:        opt.k = parse_int(val, name); break;
+            case OptionId::Setting:
+                store_setting(opt.settings, *spec, name, val);
+                break;
             case OptionId::Preset:   opt.preset = val; break;
-            // Unlike minimap2, where -s is the minimum DP score.
-            case OptionId::SyncmerS: opt.syncmer_s = parse_int(val, name); break;
-            case OptionId::Threads:  opt.threads = parse_int(val, name); break;
+            case OptionId::Threads:
+                opt.settings.threads = parse_int(val, name);
+                break;
             case OptionId::IdxNoSeq: opt.no_seq = true; break;
             case OptionId::IndexBatchBp:
                 opt.batch_bp = parse_size(val, name);
@@ -1421,9 +1264,7 @@ IndexOptions parse_index_args(int argc, char** argv, int start) {
     opt.ref_path = positional[0];
     opt.out_path =
         positional.size() == 2 ? positional[1] : positional[0] + ".faix";
-    if (opt.threads && *opt.threads < 1) {
-        throw UsageError("-t must be at least 1");
-    }
+    check_threads(opt.settings);
     if (opt.batch_bp && *opt.batch_bp < 1) {
         throw UsageError("-I must be at least 1 base");
     }
@@ -1433,9 +1274,7 @@ IndexOptions parse_index_args(int argc, char** argv, int start) {
             "-I needs the reference as a file: a multi-part index reads the "
             "FASTA once per part, which stdin cannot repeat");
     }
-    if (!fa::cpu::api::preset_is_valid(opt.preset)) {
-        throw UsageError(preset_refusal(opt.preset));
-    }
+    check_preset(opt.preset);
     return opt;
 }
 

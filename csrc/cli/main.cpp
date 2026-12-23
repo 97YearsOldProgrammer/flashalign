@@ -323,25 +323,10 @@ fa::cpu::SeedIndex build_reference_run(
 
 int run_index(const IndexOptions& opt) {
     // The same seeding resolver as align, so the index matches the preset.
-    const fa::cpu::api::PresetSeeding seeding =
-        fa::cpu::api::resolve_preset_seeding(opt.preset);
-    // 1 <= s <= k; s == k is legal, like minimap2's -w 1.
-    if (opt.k && *opt.k < 1) {
-        throw UsageError("-k must be at least 1");
-    }
-    const int build_k = opt.k.value_or(seeding.k);
-    if (opt.syncmer_s && (*opt.syncmer_s < 1 || *opt.syncmer_s > build_k)) {
-        throw UsageError(
-            "-s must be within [1,k] (k=" + std::to_string(build_k) + ")");
-    }
-    const int chain_syncmer_s =
-        opt.syncmer_s ? *opt.syncmer_s : seeding.syncmer_s;
-
-    if (build_k > fa::cpu::kFaixMaxK) {
-      throw UsageError(
-          "k=" + std::to_string(build_k) + " is too large; the maximum is " +
-          std::to_string(fa::cpu::kFaixMaxK));
-    }
+    fa::cpu::api::UserOverrides typed = opt.settings;
+    typed.cigar = false;
+    const fa::cpu::api::IndexIdentity seeding =
+        resolve_typed(opt.preset, typed).index;
 
     if (fa::cpu::api::reference_kind(opt.ref_path) ==
         fa::cpu::api::ReferenceKind::Index) {
@@ -351,9 +336,9 @@ int run_index(const IndexOptions& opt) {
     }
 
     fa::cpu::FaixBuildConfig cfg;
-    cfg.k = build_k;
-    cfg.syncmer_s = chain_syncmer_s;
-    cfg.build_threads = opt.threads.value_or(0);
+    cfg.k = seeding.k;
+    cfg.syncmer_s = seeding.syncmer_s;
+    cfg.build_threads = opt.settings.threads.value_or(0);
     // Recorded in the header; align adopts it.
     cfg.preset = opt.preset;
 
@@ -431,7 +416,7 @@ int run_index(const IndexOptions& opt) {
             mallopt(M_MMAP_THRESHOLD, 128 * 1024);
 #endif
             fa::cpu::FaixMultipartWriter::Plan plan;
-            plan.k = build_k;
+            plan.k = seeding.k;
             plan.syncmer_s = fa::cpu::htable_effective_closed_syncmer_s(cfg);
             plan.has_reference = !opt.no_seq;
             plan.preset = cfg.preset;

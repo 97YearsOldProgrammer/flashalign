@@ -173,6 +173,11 @@ std::vector<int64_t> LongReadEngine::chromosome_lengths() const { return chr_len
 
 int LongReadEngine::get_index_syncmer_s() const { return index_->build_syncmer_s(); }
 
+std::uint64_t LongReadEngine::known_introns() const {
+  const auto& junctions = rna_ctx_.opts.known_junctions;
+  return junctions ? junctions->counters().introns : 0;
+}
+
 DnaReadGeometry LongReadEngine::dna_read_geometry(int read_length) const {
   DnaReadGeometry geometry;
   geometry.vote_diag_bin_width =

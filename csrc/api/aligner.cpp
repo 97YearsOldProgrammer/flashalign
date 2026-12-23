@@ -63,11 +63,6 @@ struct LongReadAligner::Impl {
   }
 };
 
-PresetSeeding resolve_preset_seeding(std::string_view preset) {
-  const ::fa::cpu::options::PresetSeeding s =
-      ::fa::cpu::options::resolve_preset_seeding(preset);
-  return PresetSeeding{s.k, s.syncmer_s};
-}
 PresetVoteDefaults preset_vote_defaults(std::string_view preset) {
   const ::fa::cpu::options::PresetVoteDefaults d =
       ::fa::cpu::options::preset_vote_defaults(preset);
@@ -87,9 +82,6 @@ bool is_rna_preset(std::string_view preset) {
 }
 bool preset_is_valid(std::string_view preset) {
   return ::fa::cpu::options::preset_is_valid(preset);
-}
-std::string accepted_preset_names() {
-  return ::fa::cpu::options::accepted_preset_names();
 }
 LongReadAligner::LongReadAligner() = default;
 LongReadAligner::LongReadAligner(LongReadAligner &&) noexcept = default;
@@ -171,6 +163,9 @@ void LongReadAligner::update_cigar_replay(::fa::cpu::options::CsMode cs,
 
 int LongReadAligner::get_index_syncmer_s() const {
   return impl_->read([&] { return impl_->a->get_index_syncmer_s(); });
+}
+std::uint64_t LongReadAligner::known_introns() const {
+  return impl_->read([&] { return impl_->a->known_introns(); });
 }
 DnaReadGeometry LongReadAligner::dna_read_geometry(int read_length) const {
   return impl_->read([&] { return impl_->a->dna_read_geometry(read_length); });
@@ -331,37 +326,36 @@ namespace fa {
 namespace cpu {
 namespace api {
 
-ReferenceKind reference_kind(const std::string &path) {
-  if (path == "-")
-    return ReferenceKind::Sequences;
-  const auto refuse = [&](const std::string &why) {
-    return std::runtime_error(path + ": " + why);
-  };
-  // stat() first: opening a named pipe would block, and closing it could end its writer.
+namespace {
+
+std::runtime_error refusal(const std::string &path, const std::string &why) {
+  return std::runtime_error(path + ": " + why);
+}
+
+// Opens a regular file, or returns -1 for another kind of input, which cannot
+// be inspected without consuming it. stat() first: opening a named pipe would
+// block, and closing it could end its writer.
+int open_regular(const std::string &path) {
   struct stat st;
   if (::stat(path.c_str(), &st) != 0)
-    throw refuse(std::strerror(errno));
+    throw refusal(path, std::strerror(errno));
   if (S_ISDIR(st.st_mode))
-    throw refuse("is a directory");
+    throw refusal(path, "is a directory");
   if (!S_ISREG(st.st_mode))
-    return ReferenceKind::Sequences;
+    return -1;
   const int fd = ::open(path.c_str(), O_RDONLY);
   if (fd < 0)
-    throw refuse(std::strerror(errno));
+    throw refusal(path, std::strerror(errno));
+  return fd;
+}
 
-  char magic[8] = {};
-  if (::pread(fd, magic, sizeof(magic), 0) == static_cast<ssize_t>(sizeof(magic)) &&
-      (std::memcmp(magic, kFaixMagic, sizeof(magic)) == 0 ||
-       std::memcmp(magic, kFaixDevelopmentMagic, sizeof(magic)) == 0)) {
-    ::close(fd);
-    return ReferenceKind::Index;
-  }
-
-  // zlib reads plain input as is. gzclose() closes the descriptor.
+// The first character after decompression that is not white space, 0 for an
+// empty file. zlib reads plain input as is. Closes `fd`.
+char first_character(const std::string &path, int fd) {
   gzFile in = gzdopen(fd, "r");
   if (in == nullptr) {
     ::close(fd);
-    throw refuse("cannot read the file");
+    throw refusal(path, "cannot read the file");
   }
   char buffer[4096];
   char first = 0;
@@ -371,10 +365,10 @@ ReferenceKind reference_kind(const std::string &path) {
       int code = 0;
       const std::string why = gzerror(in, &code);
       gzclose(in);
-      throw refuse("cannot decompress: " + why);
+      throw refusal(path, "cannot decompress: " + why);
     }
     if (n == 0) {
-      // A gzip file cut before any content: say so before the refusal below.
+      // A gzip file cut before any content: say so before the caller refuses.
       int code = Z_OK;
       (void)gzerror(in, &code);
       if (code == Z_BUF_ERROR)
@@ -390,11 +384,43 @@ ReferenceKind reference_kind(const std::string &path) {
     }
   }
   gzclose(in);
+  return first;
+}
+
+} // namespace
+
+ReferenceKind reference_kind(const std::string &path) {
+  const int fd = path == "-" ? -1 : open_regular(path);
+  if (fd < 0)
+    return ReferenceKind::Sequences;
+  char magic[8] = {};
+  const ssize_t got = ::pread(fd, magic, sizeof(magic), 0);
+  if (got == static_cast<ssize_t>(sizeof(magic)) &&
+      (std::memcmp(magic, kFaixMagic, sizeof(magic)) == 0 ||
+       std::memcmp(magic, kFaixDevelopmentMagic, sizeof(magic)) == 0)) {
+    ::close(fd);
+    return ReferenceKind::Index;
+  }
+  if (got >= 4 && std::memcmp(magic, "MMI\2", 4) == 0) {
+    ::close(fd);
+    throw refusal(path, "an index of minimap2, which FlashAlign cannot read; give the "
+                        "reference itself");
+  }
+  const char first = first_character(path, fd);
   if (first == 0)
-    throw refuse("the file is empty");
+    throw refusal(path, "the file is empty");
   if (first != '>' && first != '@')
-    throw refuse("not a FASTA or FASTQ file, nor a FlashAlign index");
+    throw refusal(path, "not a FASTA or FASTQ file, nor a FlashAlign index");
   return ReferenceKind::Sequences;
+}
+
+void check_reads_file(const std::string &path) {
+  const int fd = path == "-" ? -1 : open_regular(path);
+  if (fd < 0)
+    return;
+  const char first = first_character(path, fd);
+  if (first != 0 && first != '>' && first != '@')
+    throw refusal(path, "not a FASTA or FASTQ file");
 }
 
 } // namespace api

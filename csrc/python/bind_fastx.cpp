@@ -25,20 +25,17 @@ struct PyFastxReader {
 void bind_fastx(nb::module_& module) {
   nb::class_<PyFastxReader>(
       module, "FastxReader",
-      "A thread-safe context-managed iterator over one FASTA/FASTQ file.\n"
+      "The records of one FASTA or FASTQ file, from fastx_read().\n"
       "\n"
-      "Made by fastx_read(); yields (name, seq, qual) tuples, or\n"
-      "(name, seq, qual, comment) with read_comment=True. Reads plain, gzip\n"
-      "and bgzf files (multi-member gzip included) and '-' for stdin;\n"
-      "refuses BAM, CRAM and SAM text. Sequences are uppercased.")
+      "An iterator that several threads may share, and a context manager that closes the file.")
       .def(
           "__iter__", [](nb::object self) { return self; },
           nb::sig("def __iter__(self) -> FastxReader"),
-          "The reader is its own iterator.")
+          "Itself.")
       .def(
           "__enter__", [](nb::object self) { return self; },
           nb::sig("def __enter__(self) -> FastxReader"),
-          "Enter a `with` block; closes the file on exit.")
+          "Itself.")
       .def(
           "__exit__",
           [](PyFastxReader& self, nb::object, nb::object, nb::object) {
@@ -47,20 +44,20 @@ void bind_fastx(nb::module_& module) {
           },
           nb::arg("exc_type") = nb::none(), nb::arg("exc_val") = nb::none(),
           nb::arg("exc_tb") = nb::none(),
-          "Close the underlying file on exiting a `with` block.")
+          "Closes the file.")
       .def(
           "close",
           [](PyFastxReader& self) {
             nb::gil_scoped_release release;
             if (self.reader) self.reader->close();
           },
-          "Close the underlying file handle immediately (idempotent).")
+          "Closes the file. Reading on is then a ValueError.")
       .def_prop_ro(
           "closed",
           [](const PyFastxReader& self) {
             return !self.reader || self.reader->closed();
           },
-          "True once close() has been called.")
+          "Whether it was closed.")
       .def(
           "__next__",
           [](PyFastxReader& self) {
@@ -83,10 +80,7 @@ void bind_fastx(nb::module_& module) {
           nb::sig("def __next__(self) -> "
                   "tuple[str, str, str | None] | "
                   "tuple[str, str, str | None, str | None]"),
-          "The next record, or StopIteration at end of file.\n"
-          "\n"
-          "The GIL is released around each read. `qual` is None for FASTA,\n"
-          "and `comment` is None when the header carries none.");
+          "The next record.");
 
   module.def(
       "fastx_read",
@@ -101,14 +95,12 @@ void bind_fastx(nb::module_& module) {
         return reader;
       },
       nb::arg("path"), nb::arg("read_comment") = false,
-      "Iterate one FASTA/FASTQ file: (name, seq, qual) per record.\n"
+      "Reads a FASTA or FASTQ file, plain or gzip'd, or '-' for stdin.\n"
       "\n"
       "    with fa.fastx_read('reads.fq.gz') as reader:\n"
       "        for name, seq, qual in reader:\n"
       "            ...\n"
       "\n"
-      "`qual` is None for FASTA. read_comment=True yields four-tuples\n"
-      "(name, seq, qual, comment). Plain, gzip and bgzf are read, and\n"
-      "path='-' reads stdin; BAM, CRAM and SAM text raise RuntimeError.\n"
-      "Unopenable paths raise FileNotFoundError / OSError.");
+      "qual is None for FASTA. read_comment=True adds the rest of the header line, or None, as\n"
+      "a fourth value. Sequences are in upper case. A file that holds something else is refused.");
 }

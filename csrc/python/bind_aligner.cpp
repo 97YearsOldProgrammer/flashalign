@@ -3,15 +3,14 @@
 #include <flashalign/aligner.hpp>
 #include <flashalign/index.hpp>
 
-#include <nanobind/stl/filesystem.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -20,180 +19,202 @@
 
 namespace nb = nanobind;
 
-// The public Aligner plus its Index, so Aligner.index can share the index with another
-// Aligner.
+// The public Aligner, its Index, so Aligner.index can share it with another Aligner, and its
+// settings, given and in force.
 struct PyAligner {
   flashalign::Index index;
   std::unique_ptr<flashalign::Aligner> aligner;
+  PyConfig config;
+  // Held over `config` and through a reconfigure(). Taken without the GIL, or a thread that holds
+  // it could wait for the GIL of one that waits for it.
+  std::mutex mutex;
 };
 
 namespace {
 
-flashalign::MapRequest make_request(const CsInput& cs,
-                                    const std::optional<bool>& md,
-                                    const std::optional<std::string>& name) {
+constexpr const char* kTarget =
+    "str | os.PathLike | Index | collections.abc.Mapping[str, str] | "
+    "collections.abc.Iterable[tuple[str, str]]";
+
+// The settings of a call: a whole Config, when one is given, and single ones to put over it.
+struct Given {
+  std::optional<flashalign::Config> config;
+  flashalign::Config single;
+  std::vector<std::string> names;  // of `single`
+
+  flashalign::Config over(flashalign::Config start) const {
+    if (config) start = *config;
+    for (const std::string& name : names) copy_setting(start, name, single);
+    return start;
+  }
+};
+
+Given read_given(const char* where, const nb::kwargs& keywords) {
+  Given given;
+  for (auto [key, value] : keywords) {
+    const std::string name = nb::cast<std::string>(key);
+    if (name == "target") continue;
+    if (name != "config") {
+      set_setting(given.single, name, value);
+      given.names.push_back(name);
+    } else if (nb::isinstance<PyConfig>(value)) {
+      const PyConfig& config = nb::cast<const PyConfig&>(value);
+      given.config = config.typed;
+      // An aligner's Config has a preset, also when the index gave it.
+      if (config.in_force) given.config->preset = config.in_force->preset;
+    } else if (!value.is_none()) {
+      throw nb::type_error((std::string(where) + ": config must be a Config, got " +
+                            shown(value)).c_str());
+    }
+  }
+  return given;
+}
+
+// The settings of an aligner now. The caller has released the GIL.
+PyConfig settings_of(PyAligner& self) {
+  const std::lock_guard<std::mutex> lock(self.mutex);
+  return self.config;
+}
+
+flashalign::Index load_or_build(nb::handle target, flashalign::Config& typed) {
+  if (nb::isinstance<flashalign::Index>(target)) return nb::cast<flashalign::Index>(target);
+  const std::optional<std::string> path = read_path(target);
+  if (path && flashalign::Index::is_index_file(*path)) {
+    flashalign::check(typed);
+    nb::gil_scoped_release release;
+    return flashalign::Index::load(*path);
+  }
+  if (typed.preset.empty()) typed.preset = "lr";
+  flashalign::check(typed);
+  if (path) {
+    nb::gil_scoped_release release;
+    return flashalign::Index::build(*path, typed);
+  }
+  const auto references = read_references(target);
+  nb::gil_scoped_release release;
+  return flashalign::Index::build(references, typed);
+}
+
+// Raises an aligner's notes as warnings on the caller's line.
+void warn(const std::vector<std::string>& notes) {
+  for (const std::string& note : notes)
+    if (PyErr_WarnEx(PyExc_UserWarning, note.c_str(), 1) < 0) throw nb::python_error();
+}
+
+flashalign::MapRequest read_request(nb::handle cs, nb::handle md) {
   flashalign::MapRequest request;
-  if (cs.has_value())
-    request.cs = parse_cs_input(cs);
-  if (md.has_value())
-    request.md = *md;
-  if (name.has_value())
-    request.name = *name;
+  request.cs = read_cs(cs);
+  request.MD = read_flag("MD", md);
   return request;
 }
 
-bool is_path_like(nb::handle obj) {
-  return nb::isinstance<nb::str>(obj) || nb::hasattr(obj, "__fspath__");
-}
-
-} // namespace
+}  // namespace
 
 void bind_aligner(nb::module_& module) {
-  nb::class_<PyAligner>(
+  nb::class_<PyAligner> aligner(
       module, "Aligner",
-      "An aligner over one reference, in the mappy manner.\n"
+      "Maps reads against one reference.\n"
       "\n"
-      "    a = fa.Aligner('ref.fa', preset='lr:hq')   # or 'ref.faix', Index, or {name: seq}\n"
-      "    for h in a.map(read_seq):\n"
+      "    a = fa.Aligner('ref.fa', 'lr:hq', threads=8, best_n=10)\n"
+      "    for h in a.map(read):\n"
       "        print(h.ctg, h.r_st, h.r_en, h.strand, h.mapq, h.cigar_str)\n"
       "\n"
-      "`target` is a path (str or os.PathLike), an Index, a {name: seq}\n"
-      "mapping, or a [(name, seq), ...] sequence. A path is judged by its\n"
-      "content: a .faix is loaded, anything else is indexed as FASTA using\n"
-      "Config.k / Config.syncmer_s when set, else the preset's seeding.\n"
+      "The reference is a FASTA file, an index (.faix), an Index, or sequences as\n"
+      "{name: sequence} or (name, sequence) pairs. A file is told apart by its content.\n"
       "\n"
-      "`preset` defaults to the preset the .faix records, or 'lr' when it\n"
-      "records none. An explicit preset wins over the index's.\n"
+      "The preset names the read type: 'lr' (Nanopore), 'lr:hq' (PacBio HiFi), 'splice' and\n"
+      "'splice:hq' (RNA, noisy and accurate), 'asm5', 'asm10', 'asm20' (assemblies). Left out,\n"
+      "it is the one the index was built for, else 'lr'.\n"
       "\n"
-      "`config` replaces the preset-derived configuration; a `config` and a\n"
-      "`preset` that disagree raise ValueError. If `threads` is 0, FASTA or\n"
-      "in-memory index building uses `config.threads`.\n"
+      "Every other setting is a keyword, and help(fa.Config) lists them. One that cannot act is\n"
+      "refused with the reason. `config` takes a whole Config; keywords go over it. A warning\n"
+      "says when an index built for another preset keeps its own k and s.\n"
       "\n"
-      "map(), map_batch(), and paf() are thread-safe and release the GIL.")
+      "map(), map_batch() and paf() may run in several threads at once and release the GIL.");
+
+  const std::string init = std::string("def __init__(self, target: ") + kTarget +
+                           ", preset: str | None = None, *, config: Config | None = None, " +
+                           settings_signature() + ") -> None";
+  aligner
       .def(
           "__init__",
-          [](PyAligner* self, nb::object target,
-             std::optional<std::string> preset, int threads,
-             std::optional<flashalign::Config> config) {
-            if (threads < 0) {
-              throw std::invalid_argument(
-                  "flashalign: threads must be >= 0 (got " +
-                  std::to_string(threads) + ")");
-            }
-            if (preset && config && config->preset != *preset) {
-              throw std::invalid_argument(
-                  "flashalign: preset='" + *preset + "' and config.preset='" +
-                  config->preset +
-                  "' disagree; pass one or the other, not both");
-            }
-            const std::string build_preset = preset   ? *preset
-                                             : config ? config->preset
-                                                      : std::string("lr");
-            const int build_threads =
-                threads > 0 ? threads : (config ? config->threads : 0);
-
-            std::optional<flashalign::Index> index;
-            if (nb::isinstance<flashalign::Index>(target)) {
-              index = nb::cast<flashalign::Index>(target);
-            } else if (is_path_like(target)) {
-              const std::filesystem::path path =
-                  nb::cast<std::filesystem::path>(target);
-              const std::string spelling = path.string();
-              const bool is_faix = flashalign::Index::is_index_file(spelling);
-              if (is_faix) {
-                nb::gil_scoped_release release;
-                index = flashalign::Index::load(spelling);
-              } else {
-                const auto seeding = flashalign::preset_seeding(build_preset);
-                const int build_k =
-                    (config && config->k) ? *config->k : seeding.first;
-                const int build_s = (config && config->syncmer_s)
-                                        ? *config->syncmer_s
-                                        : seeding.second;
-                nb::gil_scoped_release release;
-                index = flashalign::Index::build_from_fasta(
-                    spelling, build_k, build_s, build_threads, build_preset);
-              }
-            } else {
-              std::vector<std::pair<std::string, std::string>> sequences;
-              try {
-                sequences = extract_named_sequences(target);
-              } catch (const nb::python_error&) {
-                throw nb::type_error(
-                    "flashalign: target must be a path (str or os.PathLike), "
-                    "an Index, a Mapping[str, str], or a "
-                    "Sequence[tuple[str, str]]");
-              }
-              const auto seeding = flashalign::preset_seeding(build_preset);
-              const int build_k =
-                  (config && config->k) ? *config->k : seeding.first;
-              const int build_s = (config && config->syncmer_s)
-                                      ? *config->syncmer_s
-                                      : seeding.second;
-              nb::gil_scoped_release release;
-              index = flashalign::Index::build(
-                  sequences, build_k, build_s, build_threads, build_preset);
-            }
-
-            if (!config) {
-              const std::string recorded = index->preset();
-              flashalign::Config derived;
-              derived.preset = preset            ? *preset
-                               : recorded.empty() ? std::string("lr")
-                                                  : recorded;
-              derived.threads = threads;
-              config = derived;
-            }
-            std::unique_ptr<flashalign::Aligner> aligner;
+          [](PyAligner* self, nb::args args, nb::kwargs keywords) {
+            if (args.size() > 2)
+              throw nb::type_error("Aligner takes the reference and the preset by position and "
+                                   "every setting by name, as Aligner('ref.fa', 'lr', k=15)");
+            if ((args.size() > 0 && keywords.contains("target")) ||
+                (args.size() > 1 && keywords.contains("preset")))
+              throw nb::type_error("Aligner got the reference or the preset twice");
+            if (args.size() > 1) keywords["preset"] = args[1];
+            // Here None is a setting that was not given.
+            Given given = read_given("Aligner", keywords);
+            given.names.erase(std::remove_if(given.names.begin(), given.names.end(),
+                                             [&](const std::string& name) {
+                                               return keywords[name.c_str()].is_none();
+                                             }),
+                              given.names.end());
+            flashalign::Config typed = given.over({});
+            const nb::object target = args.size() > 0              ? nb::object(args[0])
+                                      : keywords.contains("target") ? nb::object(keywords["target"])
+                                                                    : nb::none();
+            if (target.is_none())
+              throw nb::type_error("Aligner needs a reference: a FASTA or .faix file, an Index, "
+                                   "or {name: sequence}");
+            flashalign::Index index = load_or_build(target, typed);
+            std::unique_ptr<flashalign::Aligner> made;
+            std::vector<std::string> notes;
+            PyConfig config;
             {
               nb::gil_scoped_release release;
-              aligner =
-                  std::make_unique<flashalign::Aligner>(*index, *config);
+              made = std::make_unique<flashalign::Aligner>(index, typed);
+              config = {std::move(typed), made->config()};
+              notes = made->notes();
             }
-            new (self) PyAligner{std::move(*index), std::move(aligner)};
+            warn(notes);
+            new (self) PyAligner{std::move(index), std::move(made), std::move(config)};
           },
-          nb::arg("target"), nb::arg("preset") = nb::none(), nb::kw_only(),
-          nb::arg("threads") = 0, nb::arg("config") = nb::none(),
-          nb::sig("def __init__(self, target: str | os.PathLike | Index | "
-                  "collections.abc.Mapping[str, str] | "
-                  "collections.abc.Sequence[tuple[str, str]], "
-                  "preset: str | None = None, *, threads: int = 0, "
-                  "config: Config | None = None) -> None"),
-          "Aligner(target, preset=None, *, threads=0, config=None)")
+          nb::sig(init.c_str()))
       .def(
           "map",
-          [](const PyAligner& self, const std::string& seq,
-             std::optional<std::string> name, CsInput cs,
-             std::optional<bool> md) {
-            const flashalign::MapRequest request = make_request(cs, md, name);
+          [](const PyAligner& self, nb::handle seq, nb::handle name, nb::handle cs,
+             nb::handle md) {
+            const std::string read = read_sequence("map()", seq);
+            flashalign::MapRequest request = read_request(cs, md);
+            if (!name.is_none()) request.name = read_text("name", name);
             flashalign::Alignment record;
             {
               nb::gil_scoped_release release;
-              record = self.aligner->map(seq, request);
+              record = self.aligner->map(read, request);
             }
             return flatten_hits(std::move(record));
           },
-          nb::arg("seq"), nb::kw_only(), nb::arg("name") = nb::none(),
-          nb::arg("cs").noconvert() = nb::none(),
-          nb::arg("MD").noconvert() = nb::none(),
-          "Align one read; returns [primary, *supplementary] or [] if unmapped.\n"
+          nb::arg("seq").none(), nb::kw_only(), nb::arg("name") = nb::none(),
+          nb::arg("cs") = nb::none(), nb::arg("MD") = nb::none(),
+          nb::sig("def map(self, seq: str, *, name: str | None = None, "
+                  "cs: bool | str | None = None, MD: bool | None = None) -> list[Hit]"),
+          "Maps one read: [primary, *supplementary], or [] when it does not map.\n"
           "\n"
-          "Pass `name` to seed equal-score tie-breaking identically to the CLI.\n"
-          "Rival hypotheses stay on the primary's `.secondary` (unless best_n=0).\n"
-          "cs and MD override Config.cs / Config.emit_md for this call.")
+          "Secondary alignments are on the primary, as Hit.secondary. cs and MD go over the\n"
+          "aligner's for this call. The read's name only breaks ties between equal scores, as\n"
+          "it does on the command line.")
       .def(
           "map_batch",
-          [](const PyAligner& self, const std::vector<std::string>& seqs,
-             std::optional<std::vector<std::string>> names, CsInput cs,
-             std::optional<bool> md) {
-            const flashalign::MapRequest request =
-                make_request(cs, md, std::nullopt);
-            const std::vector<std::string>* names_ptr =
-                names ? &*names : nullptr;
+          [](const PyAligner& self, nb::handle seqs, nb::handle names, nb::handle cs,
+             nb::handle md) {
+            const flashalign::MapRequest request = read_request(cs, md);
+            if (nb::isinstance<nb::str>(seqs) || !nb::hasattr(seqs, "__iter__"))
+              throw nb::type_error(("map_batch() takes a list of reads, got " + shown(seqs) +
+                                    "; map() takes one read").c_str());
+            std::vector<std::string> reads;
+            for (nb::handle seq : seqs) reads.push_back(read_sequence("map_batch()", seq));
+            std::vector<std::string> given;
+            if (!names.is_none())
+              for (nb::handle name : names) given.push_back(read_text("names", name));
             std::vector<flashalign::Alignment> records;
             {
               nb::gil_scoped_release release;
-              records = self.aligner->map_batch(seqs, request, names_ptr);
+              records = self.aligner->map_batch(reads, request,
+                                                names.is_none() ? nullptr : &given);
             }
             std::vector<std::vector<Hit>> out;
             out.reserve(records.size());
@@ -201,32 +222,32 @@ void bind_aligner(nb::module_& module) {
               out.push_back(flatten_hits(std::move(record)));
             return out;
           },
-          nb::arg("seqs"), nb::kw_only(), nb::arg("names") = nb::none(),
-          nb::arg("cs").noconvert() = nb::none(),
-          nb::arg("MD").noconvert() = nb::none(),
-          nb::sig("def map_batch(self, seqs: collections.abc.Sequence[str], *, "
-                  "names: collections.abc.Sequence[str] | None = None, "
+          nb::arg("seqs").none(), nb::kw_only(), nb::arg("names") = nb::none(),
+          nb::arg("cs") = nb::none(), nb::arg("MD") = nb::none(),
+          nb::sig("def map_batch(self, seqs: collections.abc.Iterable[str], *, "
+                  "names: collections.abc.Iterable[str] | None = None, "
                   "cs: bool | str | None = None, "
                   "MD: bool | None = None) -> list[list[Hit]]"),
-          "Align many reads on `threads` workers; one inner list per read.\n"
-          "\n"
-          "Pass `names` (same length as `seqs`) for CLI-identical tie-breaking.")
+          "Maps many reads on the aligner's threads: what map() gives, for each in turn.")
       .def(
           "paf",
-          [](const PyAligner& self, const std::string& name,
-             const std::string& seq, std::optional<bool> cigar,
+          [](const PyAligner& self, nb::handle name, nb::handle seq, nb::handle cigar,
              bool secondary) {
+            const std::string id = read_text("name", name);
+            const std::string read = read_sequence("paf()", seq);
+            const std::optional<bool> with_cigar = read_flag("cigar", cigar);
             nb::gil_scoped_release release;
-            return self.aligner->paf(name, seq, cigar, secondary);
+            return self.aligner->paf(id, read, with_cigar, secondary);
           },
-          nb::arg("name"), nb::arg("seq"), nb::kw_only(),
+          nb::arg("name").none(), nb::arg("seq").none(), nb::kw_only(),
           nb::arg("cigar") = nb::none(), nb::arg("secondary") = false,
-          "The CLI's PAF record(s) for one read, newline-terminated ('' if unmapped).\n"
+          nb::sig("def paf(self, name: str, seq: str, *, cigar: bool | None = None, "
+                  "secondary: bool = False) -> str"),
+          "The PAF lines `flashalign align` writes for one read, or '' when it does not map.\n"
           "\n"
-          "cigar=None follows Config.full_read_cigar (giving `flashalign align -c`\n"
-          "output when True and plain map-only PAF when False); an explicit cigar\n"
-          "that contradicts Config.full_read_cigar raises ValueError.\n"
-          "secondary=True also emits secondary rows (as --secondary=yes).")
+          "They are those of `align -c`, or of plain `align` under cigar=False on the aligner.\n"
+          "cigar=False here only leaves the cg:Z tag out. secondary=True adds the secondary\n"
+          "alignments, as --secondary=yes.")
       .def(
           "seq",
           [](const PyAligner& self, const std::string& name, std::int64_t start,
@@ -239,70 +260,86 @@ void bind_aligner(nb::module_& module) {
             }
           },
           nb::arg("name"), nb::arg("start") = 0, nb::arg("end") = -1,
-          "A slice of the reference, or None for an unknown contig.")
+          "A slice of the reference, or None when no sequence has that name.")
       .def(
           "reconfigure",
-          [](PyAligner& self, const flashalign::Config& config) {
-            nb::gil_scoped_release release;
-            self.aligner->reconfigure(config);
+          [](PyAligner& self, nb::args args, nb::kwargs keywords) {
+            if (args.size() > 1 || (args.size() == 1 && keywords.contains("config")))
+              throw nb::type_error("reconfigure() takes one Config and settings by name, as "
+                                   "reconfigure(best_n=10)");
+            if (args.size() == 1) keywords["config"] = args[0];
+            const Given given = read_given("reconfigure()", keywords);
+            std::vector<std::string> news;
+            {
+              nb::gil_scoped_release release;
+              const std::lock_guard<std::mutex> lock(self.mutex);
+              flashalign::Config typed = given.over(self.config.typed);
+              flashalign::Config asked = typed;
+              if (asked.preset.empty()) asked.preset = self.index.preset();
+              if (asked.preset.empty()) asked.preset = "lr";
+              const std::vector<std::string> said = self.aligner->notes();
+              self.aligner->reconfigure(std::move(asked));
+              self.config = {std::move(typed), self.aligner->config()};
+              for (std::string& note : self.aligner->notes())
+                if (std::find(said.begin(), said.end(), note) == said.end())
+                  news.push_back(std::move(note));
+            }
+            warn(news);
           },
-          nb::arg("config"),
-          "Install a new configuration on this aligner.\n"
+          nb::sig(("def reconfigure(self, config: Config | None = None, *, preset: str | None = "
+                   "None, " + settings_signature() + ") -> None").c_str()),
+          "Changes settings, keeping the others: reconfigure(best_n=10).\n"
           "\n"
-          "Explicit k or syncmer_s must match the index's; None inherits them.\n"
-          "Thread-safe against concurrent map() calls.")
+          "None puts a setting back to the preset's value. A Config replaces them all. When a\n"
+          "setting is refused the aligner stays as it was. k and s are the index's.")
       .def_prop_ro(
           "seq_names",
           [](const PyAligner& self) { return self.aligner->reference_names(); },
           nb::call_guard<nb::gil_scoped_release>(),
-          "Reference contig names, in index order.")
+          "Names of the reference sequences, in the order of the index.")
       .def_prop_ro(
           "seq_lengths",
           [](const PyAligner& self) {
             return self.aligner->reference_lengths();
           },
           nb::call_guard<nb::gil_scoped_release>(),
-          "Reference contig lengths, in seq_names order.")
+          "Their lengths, in the same order.")
       .def_prop_ro(
           "n_seq",
           [](const PyAligner& self) {
             return self.aligner->reference_names().size();
           },
           nb::call_guard<nb::gil_scoped_release>(),
-          "Number of reference contigs.")
+          "Number of reference sequences.")
       .def_prop_ro(
           "k", [](const PyAligner& self) { return self.index.k(); },
-          "Seed k-mer length, which is always the index's.")
+          "Seed length of the index.")
       .def_prop_ro(
-          "s", [](const PyAligner& self) { return self.index.syncmer_s(); },
-          "Closed-syncmer s, which is always the index's.")
+          "s", [](const PyAligner& self) { return self.index.s(); },
+          "Syncmer size of the index.")
       .def_prop_ro(
-          "preset",
-          [](const PyAligner& self) { return self.aligner->config().preset; },
+          "preset", [](PyAligner& self) { return settings_of(self).in_force->preset; },
           nb::call_guard<nb::gil_scoped_release>(),
-          "The preset this aligner resolved its configuration from.")
+          "The preset in force.")
       .def_prop_ro(
-          "config",
-          [](const PyAligner& self) { return self.aligner->config(); },
-          nb::call_guard<nb::gil_scoped_release>(),
-          "A copy of the resolved configuration in force.")
+          "config", &settings_of, nb::call_guard<nb::gil_scoped_release>(),
+          "The settings in force. repr() shows those that were given, print() all of them.")
       .def_prop_ro(
           "index", [](const PyAligner& self) { return self.index; },
-          "The reference-counted Index this aligner maps against.")
+          "The Index, which another Aligner can share.")
       .def(
           "__bool__", [](const PyAligner&) { return true; },
-          "Always True: a failed construction raises instead of returning a "
-          "falsy object.")
+          "Always True: an aligner that cannot be made raises.")
       .def(
           "__repr__",
-          [](const PyAligner& self) {
-            const flashalign::Config config = self.aligner->config();
+          [](PyAligner& self) {
+            const flashalign::Config config = *settings_of(self).in_force;
             return "<flashalign.Aligner preset=" + config.preset +
                    " k=" + std::to_string(self.index.k()) +
-                   " s=" + std::to_string(self.index.syncmer_s()) + " n_seq=" +
+                   " s=" + std::to_string(self.index.s()) + " n_seq=" +
                    std::to_string(self.aligner->reference_names().size()) +
-                   " threads=" + std::to_string(config.threads) + ">";
+                   " threads=" + std::to_string(config.threads.value_or(0)) + ">";
           },
           nb::call_guard<nb::gil_scoped_release>(),
-          "The preset, seeding, contig count and thread count.");
+          "The preset, k and s, the number of sequences and of threads.");
 }

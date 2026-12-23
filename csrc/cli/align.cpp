@@ -544,6 +544,7 @@ std::string resolved_config_text(const AlignOptions& opt,
   const auto& mapping = cfg.long_read();
   const auto* rna = cfg.rna();
   const bool is_rna = mode == fa::cpu::api::BackendMode::RnaSplice;
+  const fa::cpu::api::UserOverrides& typed = opt.settings;
   // (k, s) come from a loaded index, otherwise from the preset.
   const bool seeding_from_index = cfg.index.from_index;
 
@@ -571,8 +572,8 @@ std::string resolved_config_text(const AlignOptions& opt,
   const auto src = [](bool given, const char* owner) {
     return given ? "explicit" : owner;
   };
-  const auto dp_src = [&](const std::optional<int>& o) {
-    return src(o.has_value(), "preset");
+  const auto given = [&](const auto& setting) {
+    return src(setting.has_value(), "preset");
   };
 
   row("mode", is_rna ? "rna_long" : "dna_long", "resolved");
@@ -589,10 +590,9 @@ std::string resolved_config_text(const AlignOptions& opt,
   row("syncmer_downsample", i2s(cfg.index.syncmer_downsample), "builtin");
   row("output_format", opt.format, "cli");
   row("threads", i2s(cfg.common.num_threads),
-      src(opt.threads && *opt.threads > 0, "builtin"));
-
+      src(typed.threads.has_value(), "builtin"));
   row("min_support", i2s(cfg.common.min_support),
-      src(opt.min_support.has_value(), "preset"));
+      src(typed.min_support.has_value(), "preset"));
   // With a vote spacing S a read of length L votes max(F, ceil(L / S)) seeds
   // per strand, F the preset's seeds per strand (rna/map.cpp).
   const int vote_spacing =
@@ -604,10 +604,10 @@ std::string resolved_config_text(const AlignOptions& opt,
         "rule");
   else
     row("max_query_seeds", i2s(cfg.common.max_query_seeds_per_strand),
-        src(opt.vote_seeds.has_value(), "preset"));
+        src(typed.vote_seeds.has_value(), "preset"));
   if (is_rna && rna != nullptr)
     row("vote_seed_spacing", i2s(rna->vote_seed_spacing),
-        src(opt.vote_spacing.has_value(), "preset"));
+        src(typed.vote_spacing.has_value(), "preset"));
   // Above kVoteSeedNestBase a DNA selection keeps the kVoteSeedNestBase one
   // and fills it (seed/seed.h).
   if (!is_rna)
@@ -619,13 +619,13 @@ std::string resolved_config_text(const AlignOptions& opt,
   // -v NUM2; the splice presets keep kQueryTileCount.
   if (!is_rna)
     row("query_tiles", i2s(mapping.query_tiles),
-        src(opt.query_tiles.has_value(), "preset"));
+        src(typed.vote_tiles.has_value(), "preset"));
   // max_seed_occ is the effective vote occurrence cap; 0 means no filtering.
   fa::cpu::lr::LongOccPolicyConfig occ_cfg;
   occ_cfg.policy = mapping.long_occ_policy;
   occ_cfg.primary_occ_cap = mapping.long_primary_occ_cap;
   occ_cfg.platform_occ_cap = mapping.long_occ_cap;
-  const bool occ_explicit = opt.max_vote_occ.has_value();
+  const bool occ_explicit = typed.max_vote_occ.has_value();
   // The default rule is max(preset floor, index quantile), capped by an
   // optional ceiling. Until an index has been scanned (e.g. --show-config),
   // the row prints the rule instead of a number.
@@ -676,20 +676,20 @@ std::string resolved_config_text(const AlignOptions& opt,
     row("skip_self", b2s(mapping.skip_self), "preset");
     row("all_chains", b2s(mapping.all_chains), "preset");
     row("dual", mapping.dual ? "yes" : "no",
-        src(opt.dual.has_value(), "preset"));
+        src(typed.dual.has_value(), "preset"));
   }
 
   if (!is_rna)
     row("vote_ratio", f2s(mapping.vote_admission_ratio),
-        src(opt.dna_vote_admission_ratio.has_value(), "preset"));
+        src(typed.vote_ratio.has_value(), "preset"));
   row("vote_diag_bin_width", i2s(mapping.vote_diag_bin_width),
-      src(opt.vote_diag_bin_width.has_value(), "preset"));
+      src(typed.vote_width.has_value(), "preset"));
   row("vote_diag_adaptive", b2s(mapping.vote_diag_bin_width_adaptive),
       "preset");
   row("vote_diag_slope_den", i2s(mapping.vote_diag_slope_den),
-      src(opt.vote_diag_slope_den.has_value(), "preset"));
+      src(typed.vote_width_div.has_value(), "preset"));
   row("vote_diag_width_max", i2s(mapping.vote_diag_width_max),
-      src(opt.vote_diag_width_max.has_value(), "preset"));
+      src(typed.dw_max.has_value(), "preset"));
   row("mapq.output_range", "0..60", "fixed");
 
   row("interval_pad", i2s(mapping.cigar_local_interval_anchor_interval_pad),
@@ -700,51 +700,51 @@ std::string resolved_config_text(const AlignOptions& opt,
         "builtin");
   else
     row("chain_max_cands", i2s(fa::cpu::lr::dna_chain_max_candidates(mapping)),
-        src(opt.max_cands.has_value(), overlap ? "preset" : "derived"));
+        src(typed.max_cands.has_value(), overlap ? "preset" : "derived"));
 
   // lr, lr:hq: -A -B -O -E -z --score-N are the gap-fill row; the end row,
   // which prices every path, is the preset's (dp_end_row). The assembly
   // presets fill under their end row, so the two rows print as one.
   const bool fill = !is_rna;
   row("dp_match", i2s(fill ? mapping.fill_dp_match : mapping.cigar_dp_match),
-      dp_src(opt.dp_match));
+      given(typed.match));
   row("dp_mismatch",
       i2s(fill ? mapping.fill_dp_mismatch : mapping.cigar_dp_mismatch),
-      dp_src(opt.dp_mismatch));
+      given(typed.mismatch));
   row("dp_score_n", i2s(fill ? mapping.fill_dp_ambi : mapping.cigar_dp_ambi),
-      dp_src(opt.dp_score_n));
+      given(typed.score_N));
   row("dp_gap_open1",
       i2s(fill ? mapping.fill_dp_gap_open1 : mapping.cigar_dp_gap_open1),
-      dp_src(opt.dp_gap_open1));
+      given(typed.gap_open));
   row("dp_gap_extend1",
       i2s(fill ? mapping.fill_dp_gap_extend1 : mapping.cigar_dp_gap_extend1),
-      dp_src(opt.dp_gap_extend1));
+      given(typed.gap_extend));
   row("dp_gap_open2",
       i2s(fill ? mapping.fill_dp_gap_open2 : mapping.cigar_dp_gap_open2),
-      dp_src(opt.dp_gap_open2));
+      given(typed.gap_open));
   row("dp_gap_extend2",
       i2s(fill ? mapping.fill_dp_gap_extend2 : mapping.cigar_dp_gap_extend2),
-      dp_src(opt.dp_gap_extend2));
+      given(typed.gap_extend));
   row("dp_zdrop",
       i2s(fill ? mapping.fill_dp_tail_zdrop : mapping.cigar_dp_tail_zdrop),
-      dp_src(opt.dp_zdrop));
+      given(typed.zdrop));
   row("dp_end_bonus", i2s(mapping.cigar_dp_tail_end_bonus),
-      dp_src(opt.dp_end_bonus));
+      given(typed.end_bonus));
   // On a splice preset dp_bw is the fine chain's band, and -G sets both.
-  const bool intron_typed = is_rna && opt.max_intron.has_value();
+  const bool intron_typed = is_rna && typed.max_intron_len.has_value();
   row("dp_bw", i2s(mapping.cigar_dp_bw),
-      src(opt.dp_bw.has_value() || intron_typed, "preset"));
+      src(typed.bw.has_value() || intron_typed, "preset"));
   row("dp_bw_long", i2s(mapping.cigar_dp_bw_long),
-      src(opt.dp_bw_long.has_value() || intron_typed, "preset"));
-  row("dp_max_gap", i2s(mapping.cigar_dp_max_gap), dp_src(opt.dp_max_gap));
+      src(typed.bw_long.has_value() || intron_typed, "preset"));
+  row("dp_max_gap", i2s(mapping.cigar_dp_max_gap), given(typed.max_gap));
   row("dp_min_score", i2s(mapping.cigar_dp_min_dp_max),
-      dp_src(opt.dp_min_score));
+      given(typed.min_dp_score));
   row("dp_split_min_anchors", i2s(mapping.cigar_dp_split_min_anchors),
       "builtin");
   // A splice preset's inversion Z-drop is splice_inv_zdrop.
   if (fill)
     row("dp_inversion_zdrop", i2s(mapping.fill_dp_inversion_zdrop),
-        dp_src(opt.dp_zdrop));
+        given(typed.zdrop));
   if (fill && !assembly)
     row("dp_end_row",
         "A" + i2s(mapping.cigar_dp_match) + " B" +
@@ -762,7 +762,7 @@ std::string resolved_config_text(const AlignOptions& opt,
     const int builtin =
         std::decay_t<decltype(mapping)>{}.min_chain_score;
     row("min_chain_score", i2s(mapping.min_chain_score),
-        src(opt.min_chain_score.has_value(),
+        src(typed.min_chain_score.has_value(),
             mapping.min_chain_score != builtin ? "preset" : "builtin"));
   }
 
@@ -780,29 +780,29 @@ std::string resolved_config_text(const AlignOptions& opt,
           "derived");
     } else {
       row("pool_gate_occ", i2s(mapping.dna_pool_gate_occ),
-          src(opt.max_chain_occ.has_value(), "builtin"));
+          src(typed.max_chain_occ.has_value(), "builtin"));
     }
   }
   // The within-read repeat filter's fraction, where the filter runs: both
   // lanes, not the all-chains one.
   if (!overlap)
     row("query_occ_frac", f2s(mapping.query_occ_frac),
-        src(opt.q_occ_frac.has_value(), "builtin"));
+        src(typed.q_occ_frac.has_value(), "builtin"));
   // The seed selection's streak spacing (-e): on lr, lr:hq and the splice
   // presets, and on the others once -e is given.
-  if (!(assembly || overlap) || opt.occ_dist)
+  if (!(assembly || overlap) || typed.occ_dist)
     row("occ_dist", i2s(mapping.occ_dist),
-        src(opt.occ_dist.has_value(), "preset"));
+        src(typed.occ_dist.has_value(), "preset"));
 
   if (is_rna && rna != nullptr) {
     row("rna_min_intron", i2s(rna->min_intron), "preset");
     row("rna_max_intron", i2s(rna->max_intron),
-        src(opt.max_intron && *opt.max_intron > 0, "preset"));
+        src(typed.max_intron_len.has_value(), "preset"));
     row("rna_junction_bed",
         rna->junction_bed.empty() ? "off" : rna->junction_bed,
-        src(opt.rna_junction_bed.has_value(), "builtin"));
+        src(typed.junc_bed.has_value(), "builtin"));
     row("rna_junction_bonus", i2s(rna->splice_junction_bonus),
-        src(opt.rna_junction_bonus.has_value(), "preset"));
+        src(typed.junc_bonus.has_value(), "preset"));
     const char* strand = "unset";
     switch (rna->strand_mode) {
     case 0:
@@ -821,13 +821,13 @@ std::string resolved_config_text(const AlignOptions& opt,
       break;
     }
     row("rna_strand_mode", strand,
-        src(opt.splice_strand.has_value(), "preset"));
+        src(typed.splice_strand.has_value(), "preset"));
     row("splice_transition", i2s(rna->splice_transition), "preset");
     // -z's second value; as in minimap2, a scalar -z sets it too.
     row("splice_inv_zdrop", i2s(rna->splice_inversion_zdrop),
-        dp_src(opt.dp_zdrop));
+        given(typed.zdrop));
     row("rna_max_loci", i2s(rna->max_locus_chains),
-        src(opt.rna_max_loci.has_value(), "builtin"));
+        src(typed.best_n.has_value(), "builtin"));
   }
 
   if (!is_rna) {
@@ -839,13 +839,13 @@ std::string resolved_config_text(const AlignOptions& opt,
     row("dna_inv_probe.local_gate", b2s(mapping.inversion_probe_local_gate),
         "builtin");
     row("dna_rival.pri_ratio", f2s(mapping.pri_ratio),
-        src(opt.pri_ratio.has_value(), "builtin"));
+        src(typed.pri_ratio.has_value(), "builtin"));
     // -N bounds both lanes; printed where the preset has a -c lane (not the
     // overlap presets, which keep every chain).
     if (fa::cpu::api::lane_runs_stage(fa::cpu::api::LaneStage::BaseAlignment,
                                       opt.preset))
       row("dna_rival.secondary_max", i2s(mapping.secondary_max),
-          src(opt.dna_secondary_max.has_value(), "builtin"));
+          src(typed.best_n.has_value(), "builtin"));
     // The asm rows only (options/options.h chain_two_pass,
     // divergence_contrast, vote_stretch).
     if (assembly) {
@@ -856,9 +856,9 @@ std::string resolved_config_text(const AlignOptions& opt,
     }
   } else if (rna != nullptr) {
     row("rna_rival.pri_ratio", f2s(rna->rival_pri_ratio),
-        src(opt.pri_ratio.has_value(), "builtin"));
+        src(typed.pri_ratio.has_value(), "builtin"));
     row("rna_rival.min_diff", i2s(rna->rival_min_diff),
-        src(opt.rna_rival_min_diff.has_value(), "builtin"));
+        src(typed.rival_min_diff.has_value(), "builtin"));
     // Fixed thresholds are printed too, tagged [fixed]: the co-primary floor,
     // then the query a leftover interval or a locus past the catalogue's cut must hold.
     row("rna_rival.chim_score",
@@ -870,7 +870,7 @@ std::string resolved_config_text(const AlignOptions& opt,
     row("rna_rival.chimera_min_qbp",
         i2s(fa::cpu::lr::rna::kRnaChimeraMinQueryBases), "fixed");
     row("rna_rival.realize_max", i2s(rna->rival_realize_max),
-        src(opt.rna_max_loci.has_value(), "builtin"));
+        src(typed.best_n.has_value(), "builtin"));
     row("rna_mapq.qcov_tau", f2s(rna->rna_mapq_qcov_tau), "preset");
     row("rna_mapq.vote_damp", f2s(rna->rna_mapq_disjoint_vote_damp), "preset");
   }
@@ -881,9 +881,9 @@ std::string resolved_config_text(const AlignOptions& opt,
     cs_mode = "short";
   else if (cfg.common.cs == fa::cpu::options::CsMode::Long)
     cs_mode = "long";
-  row("cs", cs_mode, src(!opt.cs.empty(), "builtin"));
-  row("emit_md", b2s(cfg.common.emit_md), src(opt.emit_md, "builtin"));
-  row("emit_eqx", b2s(cfg.common.emit_eqx), src(opt.emit_eqx, "builtin"));
+  row("cs", cs_mode, src(typed.cs.has_value(), "builtin"));
+  row("emit_md", b2s(cfg.common.emit_md), src(typed.MD.has_value(), "builtin"));
+  row("emit_eqx", b2s(cfg.common.emit_eqx), src(typed.eqx.has_value(), "builtin"));
   return os.str();
 }
 
@@ -1068,9 +1068,8 @@ uint64_t decode_staging_budget(int num_threads, int io_staging_mib) {
 
 // Mapping threads: -t, or all cores but two (for the reader and writer).
 int resolve_num_threads(const AlignOptions& opt) {
-  return (opt.threads && *opt.threads > 0)
-             ? *opt.threads
-             : std::max(1, ::fa::cpu::threading::default_thread_count() - 2);
+  return opt.settings.threads.value_or(
+      std::max(1, ::fa::cpu::threading::default_thread_count() - 2));
 }
 
 // The input decode plan, minus the loan callbacks. The parallel decoders
@@ -1117,118 +1116,57 @@ bool run_needs_reference_bases(const AlignOptions& opt) {
 std::vector<std::string> own_sam_tag_keys(const AlignOptions& opt) {
   std::vector<std::string> keys = {"AS", "ms", "md", "NM", "nn", "tp", "cm",
                                    "s1", "s2", "de", "SA", "XA"};
-  if (!opt.cs.empty())
+  if (opt.settings.cs)
     keys.push_back("cs");
-  if (opt.emit_md)
+  if (opt.settings.MD)
     keys.push_back("MD");
   if (fa::cpu::api::is_rna_preset(opt.preset))
     keys.push_back("ts");
   return keys;
 }
 
-// Parsed CLI values as typed overrides, plus the CLI's preset-dependent
-// runtime defaults.
+// The typed settings, with the thread count and the CIGAR this run needs.
 fa::cpu::api::UserOverrides build_user_overrides(const AlignOptions& opt) {
-  fa::cpu::api::UserOverrides u;
-  const bool need_cigar = run_needs_cigar(opt);
-
-  // (k, s) is not set here: it comes from the .faix or the preset.
-  u.num_threads = resolve_num_threads(opt);
-  u.enable_full_read_cigar = need_cigar;
-  if (!opt.cs.empty()) {
-    u.cs = opt.cs == "long" ? fa::cpu::options::CsMode::Long
-                            : fa::cpu::options::CsMode::Short;
-  }
-  if (opt.emit_md)
-    u.emit_md = true;
-  if (opt.emit_eqx)
-    u.emit_eqx = true;
-  if (opt.dna_vote_admission_ratio)
-    u.dna_vote_admission_ratio = *opt.dna_vote_admission_ratio;
-  if (opt.max_chain_occ)
-    u.dna_pool_gate_occ = *opt.max_chain_occ;
-  if (opt.q_occ_frac)
-    u.query_occ_frac = *opt.q_occ_frac;
-  if (opt.occ_dist)
-    u.occ_dist = *opt.occ_dist;
-  if (opt.min_support)
-    u.min_support = *opt.min_support;
-  if (opt.vote_seeds)
-    u.max_query_seeds_per_strand = *opt.vote_seeds;
-  if (opt.query_tiles)
-    u.query_tiles = *opt.query_tiles;
-  if (opt.max_cands)
-    u.max_cands = *opt.max_cands;
-  if (opt.min_chain_score)
-    u.min_chain_score = *opt.min_chain_score;
-  if (opt.dual)
-    u.dual = *opt.dual;
-  // --max-vote-occ: 0 turns occurrence filtering off, >0 fixes the cap.
-  if (opt.max_vote_occ) {
-    if (*opt.max_vote_occ <= 0) {
-      u.occ_policy = std::string("off");
-    } else {
-      u.occ_policy = std::string("fixed");
-      u.primary_occ_cap = *opt.max_vote_occ;
-    }
-  }
-  if (opt.vote_diag_bin_width)
-    u.vote_diag_bin_width = *opt.vote_diag_bin_width;
-  if (opt.vote_diag_slope_den)
-    u.vote_diag_slope_den = *opt.vote_diag_slope_den;
-  if (opt.vote_diag_width_max)
-    u.vote_diag_width_max = *opt.vote_diag_width_max;
-  if (opt.dp_match)
-    u.dp_match = *opt.dp_match;
-  if (opt.dp_mismatch)
-    u.dp_mismatch = *opt.dp_mismatch;
-  if (opt.dp_score_n)
-    u.dp_ambi = *opt.dp_score_n;
-  if (opt.dp_gap_open1)
-    u.dp_gap_open1 = *opt.dp_gap_open1;
-  if (opt.dp_gap_open2)
-    u.dp_gap_open2 = *opt.dp_gap_open2;
-  if (opt.dp_gap_extend1)
-    u.dp_gap_extend1 = *opt.dp_gap_extend1;
-  if (opt.dp_gap_extend2)
-    u.dp_gap_extend2 = *opt.dp_gap_extend2;
-  if (opt.dp_zdrop)
-    u.dp_tail_zdrop = *opt.dp_zdrop;
-  if (opt.dp_zdrop_inv)
-    u.dp_inversion_zdrop = *opt.dp_zdrop_inv;
-  if (opt.dp_end_bonus)
-    u.dp_tail_end_bonus = *opt.dp_end_bonus;
-  if (opt.dp_min_score)
-    u.dp_min_dp_max = *opt.dp_min_score;
-  if (opt.dp_bw)
-    u.dp_bw = *opt.dp_bw;
-  if (opt.dp_bw_long)
-    u.dp_bw_long = *opt.dp_bw_long;
-  if (opt.dp_max_gap)
-    u.dp_max_gap = *opt.dp_max_gap;
-  // Passed as given; the resolver validates the intron bounds.
-  if (opt.max_intron)
-    u.rna_max_intron = *opt.max_intron;
-  if (opt.rna_junction_bed)
-    u.rna_junction_bed = *opt.rna_junction_bed;
-  if (opt.rna_junction_bonus)
-    u.rna_junction_bonus = *opt.rna_junction_bonus;
-  if (opt.pri_ratio)
-    u.pri_ratio = *opt.pri_ratio;
-  if (opt.rna_rival_min_diff)
-    u.rna_rival_min_diff = *opt.rna_rival_min_diff;
-  if (opt.rna_max_loci)
-    u.rna_max_loci = *opt.rna_max_loci;
-  if (opt.vote_spacing)
-    u.rna_vote_seed_spacing = *opt.vote_spacing;
-  if (opt.dna_secondary_max)
-    u.dna_secondary_max = *opt.dna_secondary_max;
-  // "auto" (-u b) maps to Unknown, the preset default.
-  if (opt.splice_strand) {
-    u.rna_strand = static_cast<int>(fa::cpu::lr::rna::parse_strand_mode(
-        opt.splice_strand->c_str(), fa::cpu::lr::rna::StrandMode::Unknown));
-  }
+  // (k, s) is not here: it comes from the .faix or the preset.
+  fa::cpu::api::UserOverrides u = opt.settings;
+  u.threads = resolve_num_threads(opt);
+  u.cigar = run_needs_cigar(opt);
   return u;
+}
+
+namespace options = fa::cpu::options;
+
+void print_note(const std::string& note) {
+  if (!note.empty())
+    std::fprintf(stderr, "[flashalign] note: %s\n",
+                 options::spell(note, options::Voice::Option).c_str());
+}
+
+// Names the typed settings that nothing in this run reads. They are accepted, as
+// minimap2 accepts them, but not in silence.
+void note_idle_settings(const AlignOptions& opt) {
+  std::string idle;
+  std::string_view option;
+  if (!run_needs_cigar(opt))
+    for (const options::Setting* setting :
+         options::typed_base_level(opt.settings, opt.preset)) {
+      if (setting->option == option) continue;
+      option = setting->option;
+      // -r's second value acts without a CIGAR.
+      const bool whole = setting->name != "bw" || !opt.settings.bw_long;
+      idle += (idle.empty() ? "{" : ", {") + std::string(setting->name) +
+              (whole ? "*}" : "}");
+    }
+  std::string note;
+  if (!idle.empty())
+    note = "without -c or -a there is no base-level alignment, so nothing reads " + idle;
+  else if (opt.settings.junc_bonus && !opt.settings.junc_bed)
+    note = "without {junc_bed} nothing reads {junc_bonus}";
+  // A lone -z sets both of its values.
+  else if (fa::cpu::api::is_rna_preset(opt.preset) &&
+           opt.settings.zdrop_inv != opt.settings.zdrop)
+    note = "the splice presets look for no inversion, so nothing reads {zdrop_inv}";
+  print_note(note);
 }
 
 // The align target, told apart by its content (api::reference_kind). Of an index only the
@@ -1339,9 +1277,9 @@ void run_show_config(const AlignOptions& opt, const ResolvedInputs& in) {
       (rna || resolved.mode() == fa::cpu::api::BackendMode::DnaLong)) {
     fa::cpu::api::LongReadAligner aligner =
         fa::cpu::api::LongReadAligner::from_index(
-            {}, in.index_path, opt.min_support.value_or(3),
-            /*chain_syncmer_downsample=*/1, req.user.num_threads.value_or(0),
-            /*reference_bases_needed=*/rna && opt.rna_junction_bed.has_value());
+            {}, in.index_path, opt.settings.min_support.value_or(3),
+            /*chain_syncmer_downsample=*/1, req.user.threads.value_or(0),
+            /*reference_bases_needed=*/rna && opt.settings.junc_bed.has_value());
     aligner.reconfigure(resolved.resolved());
     show_index_resolved(aligner, std::cout);
   }
@@ -1350,8 +1288,7 @@ void run_show_config(const AlignOptions& opt, const ResolvedInputs& in) {
 } // namespace
 
 int run_align(const AlignOptions& cli_options) {
-  // Only the preset, when a .faix supplies it, and -N, once the preset is
-  // settled, are rewritten.
+  // Only the preset is rewritten, when a .faix supplies it.
   AlignOptions opt = cli_options;
   refuse_sam_text_reads(opt.reads_paths);
   const ResolvedInputs in = resolve_inputs(opt);
@@ -1382,6 +1319,8 @@ int run_align(const AlignOptions& cli_options) {
   // parse.cpp ran these for a typed -x.
   if (opt.preset_source != "explicit")
     settle_preset_options(opt);
+  if (!opt.quiet && !opt.show_config)
+    note_idle_settings(opt);
   // RNA mapping needs the reference bases even without a CIGAR. Checked
   // after the preset is settled and before --show-config, so a dry run
   // refuses what a real run would.
@@ -1478,9 +1417,9 @@ int run_align(const AlignOptions& cli_options) {
       dna_aligner = std::make_unique<fa::cpu::api::LongReadAligner>(
           fa::cpu::api::LongReadAligner::from_index(
               std::move(genome.sequences), in.index_path,
-              opt.min_support.value_or(3),
+              opt.settings.min_support.value_or(3),
               /*chain_syncmer_downsample=*/1,
-              req.user.num_threads.value_or(0),
+              req.user.threads.value_or(0),
               run_needs_reference_bases(opt), part_spans[part],
               packed_reference));
       if (!resolved) {
@@ -1489,25 +1428,8 @@ int run_align(const AlignOptions& cli_options) {
         req.index.syncmer_s = dna_aligner->get_index_syncmer_s();
         resolved = fa::cpu::api::resolve_options(req);
         // As minimap2, note when the index's (k, s) differ from the preset's.
-        if (!opt.quiet) {
-          const fa::cpu::api::PresetSeeding seeding =
-              fa::cpu::api::resolve_preset_seeding(opt.preset);
-          const int got_k = dna_aligner->config().index.k;
-          const int got_s = dna_aligner->get_index_syncmer_s();
-          if (seeding.k != got_k) {
-            std::fprintf(
-                stderr,
-                "[flashalign] note: prebuilt index k=%d overrides preset "
-                "%s (k=%d); rebuild the index to change k\n",
-                got_k, opt.preset.c_str(), seeding.k);
-          }
-          if (seeding.syncmer_s != got_s) {
-            std::fprintf(stderr,
-                         "[flashalign] note: prebuilt index s=%d overrides "
-                         "preset %s (s=%d); rebuild the index to change s\n",
-                         got_s, opt.preset.c_str(), seeding.syncmer_s);
-          }
-        }
+        if (!opt.quiet)
+          print_note(options::seeding_note(opt.preset, req.index.k, req.index.syncmer_s));
       }
     } else {
       req.index.has_index = false;
@@ -1515,10 +1437,13 @@ int run_align(const AlignOptions& cli_options) {
       dna_aligner = std::make_unique<fa::cpu::api::LongReadAligner>(
           std::move(genome.sequences), resolved->k(),
           resolved->min_support(), resolved->syncmer_s(),
-          resolved->syncmer_downsample(), req.user.num_threads.value_or(0),
+          resolved->syncmer_downsample(), req.user.threads.value_or(0),
           packed_reference);
     }
     dna_aligner->reconfigure(resolved->resolved());
+    if (part == 0 && !opt.quiet && opt.settings.junc_bed && run_needs_cigar(opt) &&
+        dna_aligner->known_introns() == 0)
+      print_note(options::no_junction_note(*opt.settings.junc_bed));
     backend_mode = resolved->mode();
     auto* p = dna_aligner.get();
     align_batch = [p](const std::vector<std::string>& seqs,

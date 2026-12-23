@@ -476,10 +476,6 @@ with every seed. minimap2's
 .B \-v
 is its verbosity level; here that is
 .BR \-\-quiet .
-The Python field for
-.I NUM1
-is
-.BR Config.max_query_seeds .
 DNA presets only; the splice presets take
 .BR \-\-vote\-spacing .
 .TP
@@ -539,7 +535,7 @@ and
 .B \-B
 within [1,127] and
 .B \-\-end\-bonus
-at least \-1; a row that fails exits 1. The read-end extensions use
+at least \-1; a row that fails is refused. The read-end extensions use
 the preset's own row, which also scores every alignment, so AS,
 .B \-S
 and
@@ -672,8 +668,7 @@ votes with max(128, ceil(\fIL\fR/\fIINT\fR)) seeds per strand, one per equal til
 of at most 128 times
 .I INT
 bases votes with 128 seeds as before; 0 keeps the fixed 128. The vote serves
-plain PAF and base-level output alike. The Python field is
-.BR Config.vote_seed_spacing .
+plain PAF and base-level output alike.
 Splice presets only.
 .SS Input/output options
 .TP 10

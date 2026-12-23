@@ -2,75 +2,94 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace flashalign {
 
-/** Form of the cs:Z difference string (minimap2 --cs[=short|long]); None emits none. */
+/** Form of the cs:Z difference string (minimap2 --cs[=short|long]); None writes none. */
 enum class CsMode { None, Short, Long };
 
 /**
- * Mapping options, mirroring the alignment options in `flashalign align --help` and
- * `flashalign.1`. Unset optional fields inherit the preset's value; explicit values are
- * validated by the option resolver (throwing std::invalid_argument on refusal).
+ * The settings of an Aligner. An unset one takes the preset's value.
+ *
+ * A setting has the name of the command line's long option. Where the option is a letter, it has
+ * mappy's or minimap2's word for it, else a plain one. settings() lists every one with its option
+ * and what it does, and the manual flashalign.1 says more.
  */
 struct Config {
-  std::string preset = "lr";           ///< 'lr', 'lr:hq', 'splice', 'splice:hq', 'asm5', 'asm10', 'asm20' [-x]
-  std::optional<int> k;                ///< seed k-mer length [-k]; validated against a prebuilt index
-  std::optional<int> syncmer_s;        ///< closed-syncmer s [-s]; validated against a prebuilt index
-  int threads = 0;                     ///< worker threads [-t]; 0 = available CPUs
-  bool full_read_cigar = true;         ///< realize base-level CIGARs; false maps only (plain PAF)
+  /// [-x] 'lr', 'lr:hq', 'splice', 'splice:hq', 'asm5', 'asm10' or 'asm20'. Empty takes the
+  /// preset the index was built for, else 'lr'.
+  std::string preset;
+  std::optional<int> k;            ///< [index -k] fixed by a loaded index
+  std::optional<int> s;            ///< [index -s] fixed by a loaded index
+  std::optional<int> threads;      ///< [-t] 0 or unset: one per available CPU
+  std::optional<bool> cigar;       ///< [-c] base-level alignment; unset is on
 
   // Placement
-  std::optional<int> dp_max_gap;           ///< maximum elongation/chain gap [-g]
-  std::optional<int> dp_bw;                ///< bandwidth NUM1 [-r]
-  std::optional<int> dp_bw_long;           ///< bandwidth NUM2 [-r]
-  std::optional<int> min_chain_score;      ///< minimal chaining score [-m]; DNA only
-  std::optional<double> pri_ratio;         ///< secondary-to-primary score ratio [-p], [0, 1]
-  std::optional<int> best_n;               ///< secondary alignments retained per read [-N]; 0 suppresses secondaries
-  std::optional<int> min_support;          ///< minimal seeds on a vote peak [--min-support]
-  std::optional<int> max_vote_occ;         ///< vote seed occurrence cap [--max-vote-occ]; 0 = off, unset = preset/index rule
-  std::optional<double> vote_ratio;        ///< vote admission ratio [--vote-ratio], [0, 1]; DNA only
-  std::optional<int> max_chain_occ;        ///< dense-chain pool occurrence gate [--max-chain-occ]; 0 = off; DNA only
-  std::optional<double> q_occ_frac;        ///< within-read repeat filter [--q-occ-frac], [0, 1]; 0 = off
-  std::optional<int> occ_dist;             ///< seed-selection streak spacing [-e]; 0 = off
-  std::optional<int> max_query_seeds;      ///< vote seeds per strand [-v NUM1]; 0 = all; DNA only
-  std::optional<int> query_tiles;          ///< query tiles per read [-v NUM2], 1..4096; DNA only
-  std::optional<int> vote_diag_bin_width;  ///< base vote diagonal bin width [-W NUM1]
-  std::optional<int> vote_diag_slope_den;  ///< read-length divisor [-W NUM2]; 0 = fixed width; DNA only
-  std::optional<int> vote_diag_width_max;  ///< cap on adaptive vote bin width [--dw-max]; DNA only
-  std::optional<int> max_cands;            ///< placement candidates per strand [--max-cands], 1..64; DNA only
+  std::optional<int> max_gap;          ///< [-g]
+  std::optional<int> bw;               ///< [-r NUM1]
+  std::optional<int> bw_long;          ///< [-r NUM2]
+  std::optional<int> min_chain_score;  ///< [-m] DNA presets
+  std::optional<double> pri_ratio;     ///< [-p]
+  std::optional<int> best_n;           ///< [-N]
+  std::optional<int> max_vote_occ;     ///< [--max-vote-occ]
 
-  // Alignment
-  std::optional<int> dp_match;         ///< matching score [-A]
-  std::optional<int> dp_mismatch;      ///< mismatch penalty [-B]
-  std::optional<int> dp_score_n;       ///< ambiguous-base penalty [--score-N]
-  std::optional<int> dp_gap_open1;     ///< first gap-open penalty [-O]
-  std::optional<int> dp_gap_extend1;   ///< first gap-extension penalty [-E]
-  std::optional<int> dp_gap_open2;     ///< second gap-open penalty [-O]
-  std::optional<int> dp_gap_extend2;   ///< second gap-extension penalty [-E]
-  std::optional<int> dp_zdrop;         ///< Z-drop score [-z NUM1]
-  std::optional<int> dp_zdrop_inv;     ///< inversion Z-drop score [-z NUM2]; unset follows dp_zdrop
-  std::optional<int> dp_end_bonus;     ///< alignment end bonus [--end-bonus], >= -1
-  std::optional<int> dp_min_score;     ///< minimal peak DP alignment score [-S / --min-dp-score]
+  // Base-level alignment
+  std::optional<int> match;                        ///< [-A]
+  std::optional<int> mismatch;                     ///< [-B]
+  std::optional<std::pair<int, int>> gap_open;     ///< [-O]
+  std::optional<std::pair<int, int>> gap_extend;   ///< [-E]
+  std::optional<int> score_N;                      ///< [--score-N]
+  std::optional<int> zdrop;                        ///< [-z INT1]
+  std::optional<int> zdrop_inv;                    ///< [-z INT2] a lone -z sets both
+  std::optional<int> end_bonus;                    ///< [--end-bonus]
+  std::optional<int> min_dp_score;                 ///< [-S]
 
-  // Splice
-  std::optional<int> rna_max_intron;          ///< maximum intron length [-G]; sets dp_bw/dp_bw_long; splice only
-  /// Transcript strand [-u]: 'auto'/'b', 'forward'/'f', 'reverse'/'r', 'none'/'n'; splice only.
-  std::optional<std::string> rna_strand_mode;
-  std::optional<std::string> rna_junction_bed;  ///< known junctions BED6/BED12 [--junc-bed]; splice only
-  std::optional<int> rna_junction_bonus;        ///< known-junction bonus [--junc-bonus], [0, 127]; splice only
-  std::optional<int> vote_seed_spacing;         ///< one vote seed per INT bases [--vote-spacing]; 0 = fixed 128; splice only
+  // Splice presets
+  std::optional<int> max_intron_len;          ///< [-G] also sets bw and bw_long when those are unset
+  std::optional<std::string> splice_strand;   ///< [-u] "f", "b", "r" or "n"
+  std::optional<std::string> junc_bed;        ///< [--junc-bed]
+  std::optional<int> junc_bonus;              ///< [--junc-bonus]
 
-  // Output content
-  CsMode cs = CsMode::None;   ///< cs:Z difference string [--cs]; implies full_read_cigar
-  bool emit_md = false;       ///< MD:Z difference string [--MD]; implies full_read_cigar
-  bool emit_eqx = false;      ///< =/X CIGAR operators [--eqx]
+  // Output
+  std::optional<CsMode> cs;   ///< [--cs]
+  std::optional<bool> MD;     ///< [--MD]
+  std::optional<bool> eqx;    ///< [--eqx]
 };
 
+/** One setting of Config, for a program that lists settings or reads them by name. */
+struct Setting {
+  using Member = std::variant<
+      std::optional<int> Config::*, std::optional<double> Config::*,
+      std::optional<bool> Config::*, std::optional<std::string> Config::*,
+      std::optional<std::pair<int, int>> Config::*, std::optional<CsMode> Config::*>;
+
+  std::string_view name;    ///< the member's name
+  std::string_view option;  ///< the command line's option
+  std::string_view about;   ///< what it does
+  Member member;
+};
+
+/** Every setting but the preset, in the order of Config. */
+const std::vector<Setting>& settings();
+
+/** Why Config has no setting `name`, in a sentence: its name today, mappy's word, the command
+ *  line's option, or the setting most like it. */
+std::string unknown_setting(std::string_view name);
+
 /**
- * The (k, syncmer_s) pair a preset builds its index with.
- * @throws std::invalid_argument for an unknown or refused preset
+ * Checks the settings that can be judged without an index.
+ * @throws std::invalid_argument for a value outside its limits and, with a preset named, for a
+ *         setting or a combination the preset refuses
+ */
+void check(const Config& config);
+
+/**
+ * The (k, s) pair a preset builds its index with.
+ * @throws std::invalid_argument for a preset this API does not have
  */
 std::pair<int, int> preset_seeding(const std::string& preset);
 

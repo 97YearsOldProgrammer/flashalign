@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -26,43 +28,38 @@ class Index {
 
   /**
    * Loads a .faix written by `flashalign index` or save().
-   * @throws std::system_error when the file cannot be opened
+   * @throws std::filesystem::filesystem_error when the file cannot be opened
    * @throws std::runtime_error when the file is invalid or unsupported
    */
   static Index load(const std::string& path);
   /**
    * Builds an index over {name, sequence} pairs, embedding the reference. Contigs are sorted
-   * by name and empty sequences skipped; duplicate or empty contig names are rejected.
-   * Use preset_seeding() for a preset's k and s; `threads` 0 uses available CPUs.
-   * An optional `preset` stamps the build preset into the index header.
-   * @throws std::invalid_argument for invalid k/s/threads/preset, empty/duplicate names, or no sequences
+   * by name and empty sequences skipped. Of `config` it reads the preset, whose k and s it
+   * takes where those are unset, and the threads; the index records the preset.
+   * @throws std::invalid_argument for a refused setting, an empty or repeated name, or no sequence
    * @throws std::runtime_error when the build fails
    */
   static Index build(
       const std::vector<std::pair<std::string, std::string>>& references,
-      int k = 21, int syncmer_s = 9, int threads = 0,
-      const std::string& preset = "");
+      const Config& config = {});
   /**
-   * Builds an index from a FASTA file (plain, gzip or bgzf, or "-" for stdin), as build().
-   * @throws std::system_error when the path cannot be opened
-   * @throws std::invalid_argument for invalid k/s/threads/preset or duplicate contig names
-   * @throws std::runtime_error when the file cannot be read or holds no sequence
+   * The same over a FASTA file: plain, gzip or bgzf, or "-" for stdin.
+   * @throws std::filesystem::filesystem_error when the file cannot be opened
+   * @throws std::runtime_error when it cannot be read or holds no sequence
    */
-  static Index build_from_fasta(
-      const std::string& path, int k = 21, int syncmer_s = 9,
-      int threads = 0, const std::string& preset = "");
+  static Index build(const std::string& path, const Config& config = {});
   /**
    * Whether `path` is a .faix, judged from its header, not its name. Never throws; false for
    * "-" and for a path that cannot be opened.
    */
   static bool is_index_file(const std::string& path);
 
-  /** Writes the index as a .faix. @throws std::system_error / std::runtime_error on failure */
+  /** Writes the index as a .faix. @throws std::filesystem::filesystem_error on failure */
   void save(const std::string& path) const;
   /** Seed k-mer length. */
   int k() const;
   /** Closed-syncmer s. */
-  int syncmer_s() const;
+  int s() const;
   /** Whether the reference sequence is embedded (sequence() and base alignment need it). */
   bool has_reference() const;
   /** Total reference bases. */
@@ -84,7 +81,7 @@ class Index {
    * The first call unpacks the whole reference at one byte per base and caches it for every
    * copy of this Index; later calls only copy.
    * @throws std::out_of_range for an unknown name
-   * @throws std::logic_error when the index embeds no reference
+   * @throws std::runtime_error when the index embeds no reference
    */
   std::string sequence(
       const std::string& name, std::int64_t start = 0,

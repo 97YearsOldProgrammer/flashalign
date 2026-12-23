@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -59,8 +60,7 @@ enum class OptionId {
     // -a, minimap2's "output SAM".
     OutputSam,
     Cs, Md, Eqx,
-    // seeding (align and index)
-    Preset, K, SyncmerS,
+    Preset,
     // index: build the .faix without reference bases. Names and lengths are
     // still written, so the index supports plain PAF only.
     IdxNoSeq,
@@ -69,32 +69,8 @@ enum class OptionId {
     IndexBatchBp,
     // align: runtime
     Threads, BatchBp, IoStaging, Progress, Quiet,
-    // align: seed occurrence caps for the vote and the dense chain, and the
-    // read's own repeats
-    MaxVoteOcc, MaxChainOcc, QOccFrac, OccDist,
-    // align: minimal chain score (minimap2 -m)
-    MinChainScore,
-    // align: vote peak admission
-    VoteRatio,
-    // align: the vote's bin width (-W) and its cap (--dw-max)
-    VoteDiagBinWidth, VoteDiagWidthMax,
-    MinSupport,
-    // align: the vote's seeds per strand and query tiles per read (-v), and
-    // its candidates per strand
-    VoteSeeds, MaxCands,
-    // align: DP scoring (minimap2 -A/-B/-O/-E/-z, --score-N, --end-bonus).
-    // DpMinScore is minimap2's -s, spelled -S here.
-    DpMatch, DpMismatch, DpGapOpen, DpGapExtend, DpZdrop, DpScoreN, DpEndBonus,
-    DpMinScore,
-    // align: band geometry (minimap2 -r) and maximum gap (minimap2 -g).
-    DpBw, DpMaxGap,
-    // RNA intron bounds, strand and junction annotation
-    MaxIntron, SpliceStrand, RnaJunctionBed, RnaJunctionBonus,
-    // Secondary retention ratio (-p), the RNA retention band
-    // (--rival-min-diff) and the catalogue depth and realization budget (-N)
-    PriRatio, SpliceRivalMinDiff, SpliceMaxLoci,
-    // RNA: one vote seed per this many query bases
-    VoteSpacing,
+    // a setting of options/settings.h, named by OptionSpec::setting
+    Setting,
     // align: reporting
     Stats, ShowConfig,
   // clang-format on
@@ -107,6 +83,7 @@ enum class ValueKind {
   Int,     // single integer
   IntPair, // INT or INT,INT
   Size,    // base-pair size with optional k/m/g suffix
+  SizePair, // NUM or NUM,NUM, each a size
   Str,     // free string
 };
 
@@ -125,6 +102,9 @@ enum ModeMask : unsigned {
 
 using ::fa::cpu::api::LaneStage;
 
+// An option, whichever of its spellings was typed.
+using OptionKey = std::pair<OptionId, std::string_view>;
+
 // One row of the registry. Either spelling may be absent.
 struct OptionSpec {
   OptionId id;
@@ -141,6 +121,10 @@ struct OptionSpec {
   // The stage the option configures; refused where the preset's lane does
   // not run it (cli/parse.cpp option_stage_refusal).
   LaneStage stage = LaneStage::None;
+  // OptionId::Setting only: the setting, the first of two for NUM1[,NUM2].
+  std::string_view setting = "";
+
+  OptionKey key() const { return {id, setting}; }
 };
 
 } // namespace fa::cpu::cli
@@ -168,13 +152,6 @@ struct AlignOptions {
     bool sam_hit_only = false;
     bool paf_no_hit = false;
     bool paf_cigar = false;
-    // --cs[=short|long] / --MD: minimap2 difference strings, DNA presets only.
-    // Both imply CIGAR realization, so PAF gets cg:Z too. cs is "" when not
-    // requested, otherwise "short" or "long".
-    std::string cs;
-    bool emit_md = false;
-    // --eqx: =/X CIGAR operators instead of M, as minimap2 --eqx.
-    bool emit_eqx = false;
     // -Y/--soft-clip-supp: soft-clip supplementary records, keeping the full
     // SEQ. The default is hard clipping, as in minimap2.
     bool soft_clip_supp = false;
@@ -196,7 +173,9 @@ struct AlignOptions {
     // which, for --show-config.
     std::string preset = "lr";
     std::string preset_source = "builtin";
-    std::optional<int> threads;
+    // The typed settings (options/settings.h); -t is among them. preset and
+    // cigar are not: they are `preset` and paf_cigar here.
+    fa::cpu::api::UserOverrides settings;
     // -K [default 500M]: from -t 2, the bound on the bases alive from read to
     // written; at -t 1, the bases per batch. The reader closes a batch or chunk
     // after the cumulative input length reaches its budget; a single
@@ -205,97 +184,16 @@ struct AlignOptions {
     // --io-staging: MiB of decompressed input the parallel gzip decoder may
     // hold ahead of the reader, as a ceiling; 0 scales it with -t.
     int io_staging_mib = 0;
-    std::optional<int> min_support;
-    // -v NUM1[,NUM2]: the vote's seeds per strand, >= 0 (0 is every seed),
-    // and the query tiles per read, 1..kMaxQueryTiles; a lone NUM1 keeps the
-    // preset's tiles. DNA presets only.
-    std::optional<int> vote_seeds;
-    std::optional<int> query_tiles;
-    // --vote-spacing INT: one vote seed per INT query bases above the seeds
-    // per strand, >= 0; 0 keeps the seeds per strand. RNA presets only.
-    std::optional<int> vote_spacing;
-    // --max-cands INT: the vote's peaks and the catalogue's candidates per
-    // strand, 1..64, or 1..16383 in the all-chains lane
-    // (check_max_cands_range). DNA presets only.
-    std::optional<int> max_cands;
-    // -m: minimap2's minimal chain score, >= 1. DNA presets only.
-    std::optional<int> min_chain_score;
-    // --dual yes|no: whether an overlap preset prints a pair from both of its
-    // reads or, with no, only from its shorter read, ties broken by name.
-    // Unset, the preset's value. Overlap presets only.
-    std::optional<bool> dual;
-    // -W NUM1[,NUM2] and --dw-max: a read of length L votes into bins of
-    // clamp(L / NUM2, NUM1, --dw-max). NUM1 alone keeps the preset's NUM2,
-    // and NUM2 0 drops the length term. NUM2 and --dw-max: DNA presets only.
-    std::optional<int> vote_diag_bin_width;
-    std::optional<int> vote_diag_slope_den;
-    std::optional<int> vote_diag_width_max;
-    // -G, the maximum intron; it takes a k/m/g suffix and drops a -r typed
-    // before it.
-    std::optional<int> max_intron;
-    // -u {f,b,r,n} (RNA only), stored as forward, auto, reverse or none.
-    // auto is the preset default; none scores no splice motif and writes no
-    // ts:A.
-    std::optional<std::string> splice_strand;
-    std::optional<std::string> rna_junction_bed;
-    std::optional<int> rna_junction_bonus;
-    // -p: the DNA -c lane's secondary credibility ratio, the RNA rival
-    // retention ratio.
-    std::optional<double> pri_ratio;
-    // RNA: the secondary retention band (--rival-min-diff) and the catalogue
-    // depth (-N + 1), which also sets the realization budget.
-    std::optional<int> rna_rival_min_diff;
-    std::optional<int> rna_max_loci;
-    // DNA: -N, minimap2's best_n, the cap on secondary alignments.
-    std::optional<int> dna_secondary_max;
-    // --vote-ratio: admit vote peaks by their ratio to the read's best vote,
-    // in [0,1]; 0 admits by count. DNA presets only.
-    std::optional<double> dna_vote_admission_ratio;
-    // --max-chain-occ N: global occurrence gate on the dense chain's anchor
-    // pool; 0 is no gate. Unset, the vote's cap applies. DNA presets only.
-    std::optional<int> max_chain_occ;
-    // --q-occ-frac F: minimap2's q_occ_frac, the within-read repeat
-    // filter's fraction of the read's seeds, in [0,1]; 0 turns the filter
-    // off. Every preset but the overlap ones.
-    std::optional<double> q_occ_frac;
-    // -e INT: minimap2's occ_dist, the seed selection's streak spacing, >= 0;
-    // 0 turns the selection off. Every preset.
-    std::optional<int> occ_dist;
-    // --max-vote-occ INT: the vote's seed occurrence cap. Unset, the cap is
-    // max(the preset's value, the index's mid-occurrence quantile); 0 turns
-    // filtering off and >0 fixes the cap. On a DNA preset the chain's
-    // occurrence thresholds follow it.
-    std::optional<int> max_vote_occ;
-    // DP scoring. A single -O or -E value sets both affine gap costs.
-    std::optional<int> dp_match;       // -A          -> cigar_dp_match_
-    std::optional<int> dp_mismatch;    // -B          -> cigar_dp_mismatch_
-    std::optional<int> dp_score_n;     // --score-N   -> cigar_dp_ambi_
-    std::optional<int> dp_gap_open1;   // -O (1st)    -> cigar_dp_gap_open1_
-    std::optional<int> dp_gap_open2;   // -O (2nd)    -> cigar_dp_gap_open2_
-    std::optional<int> dp_gap_extend1; // -E (1st)    -> cigar_dp_gap_extend1_
-    std::optional<int> dp_gap_extend2; // -E (2nd)    -> cigar_dp_gap_extend2_
-    std::optional<int> dp_zdrop;       // -z (1st)    -> cigar_dp_tail_zdrop_
-    std::optional<int> dp_zdrop_inv;   // -z (2nd)    -> cigar_dp_inversion_zdrop_
-    std::optional<int> dp_end_bonus;   // --end-bonus -> cigar_dp_tail_end_bonus_
-    std::optional<int> dp_min_score;   // -S (mm2 -s) -> cigar_dp_min_dp_max_
-    // DP bandwidths. A single -r value leaves the long-join bandwidth unset.
-    std::optional<int> dp_bw;          // -r (1st)    -> cigar_dp_bw_
-    std::optional<int> dp_bw_long;     // -r (2nd)    -> cigar_dp_bw_long_
-    // -g: the DP's maximum gap (on a splice preset also the fine chain's
-    // query gap).
-    std::optional<int> dp_max_gap;
     // Every option the command line gave, filled where the parser dispatches
     // a spelling.
-    std::set<OptionId> given_options;
+    std::set<OptionKey> given_options;
 };
 
 struct IndexOptions {
     std::string ref_path;
     std::string out_path;
     std::string preset = "lr";
-    std::optional<int> k;          // unset => k comes from the preset
-    std::optional<int> threads;    // unset => build with all available
-    std::optional<int> syncmer_s;  // >0 overrides the preset-derived closed-syncmer s
+    fa::cpu::api::UserOverrides settings;  // -k, -s and -t
     bool no_seq = false;           // --idx-no-seq: write no reference payload
     // -I: at most this many reference bases per index part; unset is one part.
     std::optional<int64_t> batch_bp;
@@ -303,12 +201,14 @@ struct IndexOptions {
 };
 
 AlignOptions parse_align_args(int argc, char** argv, int start);
-// The checks that read opt.preset, once it is settled; throws UsageError. An
-// option of a stage the preset's lane does not run, or of the other kind of
-// preset, is refused, --max-cands outside the lane bound's range too
-// (1..kMaxCatalogueLaneBound, or 1..kAllChainsLaneBound on an overlap
-// preset); on a DNA preset -N becomes dna_secondary_max.
-void settle_preset_options(AlignOptions& opt);
+// The checks that read opt.preset, once it is settled; throws UsageError for an
+// option of a stage the preset's lane does not run and for whatever the
+// resolver refuses.
+void settle_preset_options(const AlignOptions& opt);
+// resolve_options() of what was typed; a refusal is a UsageError in the
+// spelling of the options.
+fa::cpu::api::ResolvedOptions resolve_typed(
+    const std::string& preset, const fa::cpu::api::UserOverrides& typed);
 IndexOptions parse_index_args(int argc, char** argv, int start);
 
 }  // namespace fa::cpu::cli
