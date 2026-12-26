@@ -1169,7 +1169,9 @@ struct Record {
   double pool_subsc = 0.0;
   int pool_n_sub = 0;
   int parent = -1;
-  // Its rank in an exact dp_max tie (step 4).
+  // What it is ranked by (step 4): its AS or kept_gap_score, and in an exact
+  // tie its hash.
+  int rank = 0;
   std::uint64_t tie = 0;
   // Its entry of the outcome's rivals and the entry dp_max2 came from; -1 for
   // none.
@@ -1475,6 +1477,23 @@ int filter_records(const DnaContext& context, std::vector<Record>& records) {
   return static_cast<int>(before - records.size());
 }
 
+// What a read's records are ranked by when a flank was kept across a gap
+// (options/options.h flank_min_points): AS, the length of a gap charged at most
+// what it was then (dna.h kDnaGapDoublingPoints). By AS alone that place loses
+// to a copy without the gap.
+int kept_gap_score(const DnaContext& context, const AlignResult& record) {
+  double score = record.score;
+  for (const auto& [length, op] :
+       ::fa::cpu::output::parse_cigar_ops(record.cigar))
+    if (op == 'I' || op == 'D')
+      score += std::max(
+          0.0,
+          static_cast<double>(context.opts.cigar_dp_gap_extend2) * length -
+              context.opts.cigar_dp_match * kDnaGapDoublingPoints *
+                  std::log2(1.0 + length));
+  return static_cast<int>(score);
+}
+
 // mm_update_dp_max (align.c 1022-1046).
 void update_dp_max(const DnaContext& context,
                    const DnaFamilyRealizationRequest& request, int read_length,
@@ -1700,9 +1719,11 @@ DnaRegionOutcome realize_dna_regions(
   const int min_cnt = context.opts.cigar_dp_split_min_anchors;
   const ordered::NormalizationControl normalization{
       std::max(1, context.opts.cigar_dp_bw), context.opts.min_chain_score,
-      std::max(1, context.opts.cigar_dp_max_gap)};
+      std::max(1, context.opts.cigar_dp_max_gap),
+      /*trim_left=*/true, /*trim_right=*/true, context.opts.flank_min_points};
   DnaFamilyFailure first_failure = DnaFamilyFailure::None;
   std::vector<Record> records;
+  bool gap_kept = placement.kept_selection.joined;
   for (std::size_t r = 0; r < regions.size(); ++r) {
     const Region& region = regions[r];
     const Chain& chain = chains[static_cast<std::size_t>(region.item)];
@@ -1748,6 +1769,7 @@ DnaRegionOutcome realize_dna_regions(
         refuse(DnaFamilyFailure::InvalidOrderedPath);
         break;
       }
+      gap_kept = gap_kept || current.path.flank_returned;
       BlockSplit split;
       DnaFamilyFailure failure = DnaFamilyFailure::None;
       if (!family_internal::plan_and_realize_packets(context, request, current,
@@ -1850,18 +1872,22 @@ DnaRegionOutcome realize_dna_regions(
     return out;
   }
 
-  // 4. Re-select on the aligned spans, in AS order, dp_max breaking its ties
-  // (mm_hit_sort orders by dp_max alone). In an exact tie the read-seeded hash
-  // of the record's contig, strand and reference start decides (seed/seed.h),
-  // then contig and start.
-  for (Record& record : records)
+  // 4. Re-select on the aligned spans, in AS order (kept_gap_score's when a
+  // flank was kept across a gap), dp_max breaking its ties (mm_hit_sort orders
+  // by dp_max alone). In an exact tie the read-seeded hash of the record's
+  // contig, strand and reference start decides (seed/seed.h), then contig and
+  // start.
+  for (Record& record : records) {
+    record.rank = gap_kept ? kept_gap_score(context, record.alignment)
+                           : record.alignment.score;
     record.tie = tie_locus_hash(context.vote_tie_seed, record.contig,
                                 record.alignment.is_reverse,
                                 record.alignment.pos);
+  }
   std::stable_sort(records.begin(), records.end(),
                    [](const Record& left, const Record& right) {
-                     if (left.alignment.score != right.alignment.score)
-                       return left.alignment.score > right.alignment.score;
+                     if (left.rank != right.rank)
+                       return left.rank > right.rank;
                      if (left.dp_max != right.dp_max)
                        return left.dp_max > right.dp_max;
                      return std::tie(left.tie, left.contig,

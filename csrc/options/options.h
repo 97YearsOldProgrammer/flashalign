@@ -133,6 +133,12 @@ inline constexpr int kDnaHiFiTileRescueOcc = 1024;
 // (DnaLongOptions leftover_min_words); fewer can lie together by chance.
 inline constexpr int kDnaLeftoverMinWords = 4;
 
+// lr and lr:hq: the chain points a flank needs of its own to stay in its
+// record across a gap the chain or the end trim cuts (DnaLongOptions
+// flank_min_points): under them a read's extra pieces are wrong more often
+// than right.
+inline constexpr int kDnaFlankMinPoints = 120;
+
 // lr and lr:hq: the voters the chain MAPQ's vote floor (dna/dna.h
 // kDnaChainMapqVoteFloor, 40) presumes a query can field, the vote's 128
 // (DnaLongOptions vote_floor_capacity).
@@ -286,6 +292,13 @@ struct DnaLongOptions {
   // is off. A piece the vote draws too few seeds from is found by the words
   // already looked up. Not settable.
   int leftover_min_words = 0;
+  // lr and lr:hq: a flank with this many chain points of its own stays in its
+  // record. Two neighbouring blocks of one place with as many each become one
+  // chain, across a gap up to cigar_dp_bw_long (dna/ownership.cpp
+  // join_neighbour_blocks), and a flank with as many comes back after the end
+  // trim (dna/anchor_path.cpp normalize_for_realization). 0 is off. Not
+  // settable.
+  int flank_min_points = 0;
   // HiFi only (dna/dna.h): the late inversion probe of a seam or
   // piece runs only where the read's opposite-lane fine seeds in the drop
   // window chain to kDnaInvLocalMinAnchors anchors.

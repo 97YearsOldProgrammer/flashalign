@@ -157,6 +157,26 @@ void filter_bad_seeds_alt(OrderedAnchorPath& path, int minimum_gap,
   }
 }
 
+// How many of the `count` anchors a trim cut from `at` outward (`step` -1 or 1)
+// come back: those up to the best of their running points, when that has
+// `min_points`.
+std::size_t returned_anchors(const OrderedAnchorPath& path, std::size_t at,
+                             std::size_t count, int step, int min_points) {
+  double sum = path.minimizer_k;
+  double best = sum;
+  std::size_t kept = 1;
+  for (std::size_t n = 1; n < count; ++n) {
+    const chaining::Anchor& inner = path.selected[at];
+    const chaining::Anchor& outer = path.selected[at += step];
+    sum += step < 0 ? linked_points(outer, inner) : linked_points(inner, outer);
+    if (sum > best) {
+      best = sum;
+      kept = n + 1;
+    }
+  }
+  return count > 0 && best >= min_points ? kept : 0;
+}
+
 } // namespace
 
 ValidationResult validate(const OrderedAnchorPath& path) {
@@ -257,6 +277,16 @@ ValidationResult normalize_for_realization(OrderedAnchorPath& path,
            matched >= control.bandwidth) ||
           matched >= (fuzzy_length >> 1))
         break;
+    }
+    if (control.flank_min_points > 0) {
+      const std::size_t before =
+          returned_anchors(path, begin - 1, begin - original_begin, -1,
+                           control.flank_min_points);
+      const std::size_t after = returned_anchors(
+          path, end, original_end - end, 1, control.flank_min_points);
+      begin -= before;
+      end += after;
+      path.flank_returned = before + after > 0;
     }
     if (control.trim_left)
       path.realization_begin = begin;

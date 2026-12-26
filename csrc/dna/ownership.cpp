@@ -1,10 +1,11 @@
 // Which whole-query chain owns which stretch of the read, decided on the chains' anchors.
 #include "dna.h"
 
-
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -524,6 +525,98 @@ DnaOwnershipSelection select_chain_owners(
     out.blocks.push_back(block);
   }
   return out;
+}
+
+double linked_points(const chaining::Anchor& a, const chaining::Anchor& b) {
+  const int dq = b.q - a.q;
+  const int dr = b.r - a.r;
+  const double gap = std::abs(static_cast<double>(dq) - dr);
+  const double doublings = std::log2(1.0 + gap);
+  return std::min({b.span, dq, dr}) -
+         std::min(0.008 * b.span * gap + 0.5 * doublings,
+                  kDnaGapDoublingPoints * doublings);
+}
+
+std::vector<DnaJoinedChain> join_neighbour_blocks(
+    const DnaOwnershipSelection& selection, int reach, int min_points) {
+  struct Piece {
+    const DnaOwnershipPath* item;  // its best block's
+    int best;
+    bool joined;
+    std::vector<chaining::Anchor> anchors;
+  };
+  const auto points = [](auto at, auto end) {
+    double sum = at == end ? 0 : at->span;
+    for (; end - at > 1; ++at) sum += linked_points(at[0], at[1]);
+    return static_cast<int>(sum);
+  };
+  // `next` follows `last` in the read: after it in chain order, or before it
+  // on the reverse strand.
+  const auto join = [&](Piece& last, const Piece& next) {
+    const bool reverse = next.item->reverse;
+    if (last.item->contig != next.item->contig ||
+        last.item->reverse != reverse)
+      return false;
+    const std::vector<chaining::Anchor>& low =
+        reverse ? next.anchors : last.anchors;
+    const std::vector<chaining::Anchor>& high =
+        reverse ? last.anchors : next.anchors;
+    const chaining::Anchor& a = low.back();
+    const chaining::Anchor& b = high.front();
+    const int dq = b.q - a.q;
+    if (dq > reach || std::abs(dq - (b.r - a.r)) > reach) return false;
+    // Reference under both is a tandem copy the read has once more: each side
+    // reaches a sixth of it past the other.
+    const int twice = a.r_end() - b.r;
+    if (twice >= min_points &&
+        6 * std::min(b.r - low.front().r, high.back().r - a.r) < twice)
+      return false;
+    const auto rest = std::find_if(
+        high.begin(), high.end(), [&a](const chaining::Anchor& anchor) {
+          return anchor.q > a.q && anchor.r > a.r;
+        });
+    if (points(low.begin(), low.end()) < min_points ||
+        points(rest, high.end()) < min_points)
+      return false;
+    std::vector<chaining::Anchor> whole(low);
+    whole.insert(whole.end(), rest, high.end());
+    last.anchors = std::move(whole);
+    last.joined = true;
+    if (next.best > last.best) {
+      last.best = next.best;
+      last.item = next.item;
+    }
+    return true;
+  };
+  // The same place read backwards.
+  const auto turned = [reach](const Piece& last, const Piece& next) {
+    return last.item->contig == next.item->contig &&
+           last.item->reverse != next.item->reverse &&
+           last.anchors.front().r - next.anchors.back().r <= reach &&
+           next.anchors.front().r - last.anchors.back().r <= reach;
+  };
+  std::vector<Piece> pieces;
+  for (const DnaOwnershipBlock& block : selection.blocks) {
+    const DnaOwnershipPath& item =
+        selection.items[static_cast<std::size_t>(block.item)];
+    Piece next{&item, block.score, false,
+               {item.anchors->begin() + block.a0,
+                item.anchors->begin() + block.a1}};
+    bool found = false;
+    for (auto last = pieces.rbegin(); last != pieces.rend(); ++last) {
+      found = join(*last, next);
+      if (found || turned(*last, next)) break;
+    }
+    if (!found) pieces.push_back(std::move(next));
+  }
+  std::vector<DnaJoinedChain> joined;
+  for (Piece& piece : pieces)
+    if (piece.joined) {
+      const int score = points(piece.anchors.begin(), piece.anchors.end());
+      joined.push_back(
+          {piece.item->candidate, score, std::move(piece.anchors)});
+    }
+  return joined;
 }
 
 }  // namespace fa::cpu::lr

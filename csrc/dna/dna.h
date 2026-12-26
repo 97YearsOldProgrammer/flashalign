@@ -117,6 +117,8 @@ struct ResolvedDnaOptions {
   int vote_floor_capacity = 0;
   // options/options.h leftover_min_words.
   int leftover_min_words = 0;
+  // options/options.h flank_min_points.
+  int flank_min_points = 0;
   // HiFi presets only: a seam's or piece's late inversion probe runs only
   // over a local chain of the read's opposite-lane seeds in its drop window
   // (dna.h).
@@ -795,6 +797,31 @@ DnaOwnershipSelection select_chain_owners(
     const std::vector<DnaOwnershipPath>& paths,
     std::vector<DnaOwnershipRole>& roles);
 
+// The most a gap costs a chain that is already placed, in chain points for
+// each doubling of its length: the odds of a real gap, where the chain's own
+// price is linear and keeps a read in one place.
+inline constexpr double kDnaGapDoublingPoints = 4.4;
+
+// The chain points anchor `b` adds after `a`: its new bases less the gap
+// between them, at the chain's price or kDnaGapDoublingPoints, the lower.
+double linked_points(const chaining::Anchor& a, const chaining::Anchor& b);
+
+// Two blocks of one contig and strand, joined: one more chain of the better
+// one's candidate.
+struct DnaJoinedChain {
+  int candidate = -1;
+  int score = 0;
+  std::vector<chaining::Anchor> anchors;
+};
+
+// The finished blocks of one place that follow each other in the read, joined
+// from left to right across a gap up to `reach` where each side has
+// `min_points` of its own. Blocks of other places between the two, the content
+// of an insertion, do not keep them apart; the same place read backwards, an
+// inversion, does.
+std::vector<DnaJoinedChain> join_neighbour_blocks(
+    const DnaOwnershipSelection& selection, int reach, int min_points);
+
 }  // namespace fa::cpu::lr
 
 /**** placement_chaining ****/
@@ -820,8 +847,9 @@ struct DnaPlacementCandidateChain {
   ::fa::cpu::voting::QueryTileMask sparse_support;
   ::fa::cpu::voting::QueryTileMask dense_support;
   std::vector<chaining::Anchor> primary;
-  // Sibling paths from the same exact DP, items of the ownership selection
-  // beside the primary.
+  // Sibling paths from the same exact DP, then those joined from blocks
+  // (join_neighbour_blocks): items of the ownership selection beside the
+  // primary.
   std::vector<std::vector<chaining::Anchor>> sibling_paths;
   // Parallel to sibling_paths: each sibling's chain score. rival_sibling is
   // the index of the sibling rival_chain_score came from
@@ -888,6 +916,8 @@ struct DnaSelectionItem {
 struct DnaKeptSelection {
   std::vector<DnaSelectionItem> items;
   std::vector<DnaOwnershipRole> roles;
+  // Two of its blocks were joined (join_neighbour_blocks).
+  bool joined = false;
 };
 
 struct DnaPlacementChainingResult {
@@ -1240,6 +1270,7 @@ struct OrderedAnchorPath {
   std::size_t realization_begin = 0;
   std::size_t realization_end = 0;
   std::size_t filtered_end = 0; // where the last bad-seed filter ended
+  bool flank_returned = false;  // a flank the end trim cut came back
 };
 
 enum class ValidationCode : std::uint8_t {
@@ -1283,11 +1314,14 @@ struct NormalizationControl {
   int max_gap = 0;
   bool trim_left = true;
   bool trim_right = true;
+  // options/options.h flank_min_points.
+  int flank_min_points = 0;
 };
 
 // Pre-DP normalization as minimap2's mm_fix_bad_ends and
-// mm_filter_bad_seeds_alt, in place: the trimmed range is written to `path`
-// and the anchors between long gaps of one direction are flagged
+// mm_filter_bad_seeds_alt, in place: the trimmed range is written to `path`,
+// a cut flank coming back when it has flank_min_points of its own, and the
+// anchors between long gaps of one direction are flagged
 // ANCHOR_IGNORE / ANCHOR_LONG_JOIN in its window. minimap2's
 // mm_filter_bad_seeds, for gaps that cancel, does not run: drop_registers()
 // asks ksw2 instead. End trimming is enabled per side. `path` must pass

@@ -803,16 +803,12 @@ void chain_pooled_groups(const DnaContext& context,
   }
 }
 
-// The blocks owned on the accepted whole-query chains' anchors
-// (dna/dna.h), every candidate's primary and siblings: each block becomes one
-// block of partition.selected, in query order, with its chain range and bounds
-// in family.block_parts, and a tile goes to the block holding its middle.
-// False, with the partition left as it is, when no chain qualifies to own.
-// `kept` receives the selection's items and roles.
-bool select_block_owners(const DnaContext& context, DnaPlacementFamily& family,
-                         const DnaPlacementChainingResult& result,
-                         DnaKeptSelection& kept) {
-  namespace voting = ::fa::cpu::voting;
+// The ownership walk over the accepted whole-query chains (dna/dna.h), every
+// candidate's primary and siblings.
+DnaOwnershipSelection walk_chain_owners(
+    const DnaContext& context, const DnaPlacementFamily& family,
+    const DnaPlacementChainingResult& result,
+    std::vector<DnaOwnershipRole>& roles) {
   std::vector<DnaOwnershipPath> paths;
   for (const DnaPlacementCandidateChain& record : result.candidates) {
     if (!record.exact || record.status != DnaPlacementChainStatus::Accepted)
@@ -830,10 +826,40 @@ bool select_block_owners(const DnaContext& context, DnaPlacementFamily& family,
                            ? record.sibling_scores[j]
                            : 0});
   }
+  roles.clear();
+  return select_chain_owners(family.read_length, family.seed_length,
+                             context.opts.min_chain_score, paths, roles);
+}
+
+// The blocks the walk's owners hold: each becomes one block of
+// partition.selected, in query order, with its chain range and bounds in
+// family.block_parts, and a tile goes to the block holding its middle. Where
+// neighbouring blocks join (dna/dna.h), the joined chain is a sibling more and
+// the walk runs again: its halves are the same alignment and go. False, with
+// the partition left as it is, when no chain qualifies to own. `kept` receives
+// the selection's items and roles.
+bool select_block_owners(const DnaContext& context, DnaPlacementFamily& family,
+                         DnaPlacementChainingResult& result,
+                         DnaKeptSelection& kept) {
+  namespace voting = ::fa::cpu::voting;
   std::vector<DnaOwnershipRole> roles;
-  const DnaOwnershipSelection selection =
-      select_chain_owners(family.read_length, family.seed_length,
-                          context.opts.min_chain_score, paths, roles);
+  DnaOwnershipSelection selection =
+      walk_chain_owners(context, family, result, roles);
+  if (context.opts.flank_min_points > 0 && selection.blocks.size() > 1) {
+    std::vector<DnaJoinedChain> joined =
+        join_neighbour_blocks(selection, context.opts.cigar_dp_bw_long,
+                              context.opts.flank_min_points);
+    for (DnaJoinedChain& chain : joined)
+      for (DnaPlacementCandidateChain& record : result.candidates)
+        if (record.candidate == chain.candidate) {
+          record.sibling_paths.push_back(std::move(chain.anchors));
+          record.sibling_scores.push_back(chain.score);
+          break;
+        }
+    kept.joined = !joined.empty();
+    if (kept.joined)
+      selection = walk_chain_owners(context, family, result, roles);
+  }
   kept.items.clear();
   for (const DnaOwnershipPath& item : selection.items)
     kept.items.push_back(
