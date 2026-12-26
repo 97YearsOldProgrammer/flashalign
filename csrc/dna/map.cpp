@@ -1,6 +1,7 @@
 // The DNA conductor, DnaBackend::map_read: seeds, vote, catalogue, placement, ownership, projection or realization, MAPQ, one read at a time.
 #include "dna.h"
 
+#include "leftover.h"
 #include "../chain/chain.h" // dense_chain_scratch_bytes (kept_scratch)
 #include "../core/core.h"
 #include "../dp/dp.h"       // thread_arena_bytes (kept_scratch)
@@ -714,6 +715,13 @@ AlignResult map_read(const DnaContext& base_dctx,
         stretch > 0 ? std::move(stretch_family)
                     : build_dna_placement_family(dctx, fwd_enc, raw,
                                                  scratch.fwd, scratch.rc);
+    // The words none of these candidates explains name places of their own.
+    const std::vector<std::uint32_t>* const fwd_slots =
+        query_seed_pool.captured_slots(DnaQuerySeedStrand::Forward);
+    if (dctx.opts.leftover_min_words > 0 && placement_family.valid &&
+        fwd_slots != nullptr)
+      append_leftover_candidates(dctx, seed_ctx, *shared_fwd_syncmer_seeds,
+                                 *fwd_slots, *lookup_cache, placement_family);
     // The all-chains lane: the catalogue's chains are the records, and nothing
     // below runs.
     if (dctx.opts.all_chains) {

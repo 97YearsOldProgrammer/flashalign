@@ -37,6 +37,28 @@ HarvestWindow harvest_window(const DnaContext& context,
                                      interval_pad)};
 }
 
+HarvestWindow pass_window(const DnaContext& context,
+                          const DnaPlacementFamily& family,
+                          const DnaPlacementCandidate& candidate,
+                          int chromosome_length) {
+  const std::int64_t expected = candidate.peak.raw_ref_start;
+  HarvestWindow window = harvest_window(context, candidate.peak,
+                                        family.read_length, chromosome_length);
+  // The line-widened winner keeps its wider bound.
+  const int interval_pad =
+      context.opts.cigar_local_interval_anchor_interval_pad;
+  const std::int64_t widen = std::min<std::int64_t>(
+      pass_diagonal_band(context),
+      std::max<std::int64_t>(interval_pad, family.read_length / 8));
+  window.low = std::min(
+      window.low, std::max<std::int64_t>(0, expected - widen - interval_pad));
+  window.high = std::max(
+      window.high,
+      std::min<std::int64_t>(chromosome_length, expected + family.read_length +
+                                                    widen + interval_pad));
+  return window;
+}
+
 bool skips_own_diagonal(const DnaContext& context, int contig,
                         bool reverse) {
   return !reverse && contig == context.self_contig;
@@ -221,35 +243,6 @@ void reset_pass_record(DnaPlacementCandidateChain& record) {
   record.exact = false;
   record.deferred_anchors = 0;
   record.rescued_anchors = 0;
-}
-
-// The candidate's whole-query window on its contig, of `chromosome_length`;
-// empty when high <= low.
-internal::HarvestWindow pass_window(const DnaContext& context,
-                                    const DnaPlacementFamily& family,
-                                    const DnaPlacementCandidate& candidate,
-                                    int chromosome_length) {
-  const std::int64_t expected = candidate.peak.raw_ref_start;
-  internal::HarvestWindow window = internal::harvest_window(
-      context, candidate.peak, family.read_length, chromosome_length);
-  // The window reaches min(band, max(pad, L / 8)) further on both sides, and
-  // the line-widened winner keeps its wider bound.
-  {
-    const int interval_pad =
-        context.opts.cigar_local_interval_anchor_interval_pad;
-    const std::int64_t widen = std::min<std::int64_t>(
-        internal::pass_diagonal_band(context),
-        std::max<std::int64_t>(interval_pad, family.read_length / 8));
-    window.low = std::min(
-        window.low,
-        std::max<std::int64_t>(0, expected - widen - interval_pad));
-    window.high = std::max(
-        window.high,
-        std::min<std::int64_t>(
-            chromosome_length,
-            expected + family.read_length + widen + interval_pad));
-  }
-  return window;
 }
 
 // A member of a group's pass: its candidate's index in the family and its
@@ -697,9 +690,9 @@ void chain_pooled_groups(const DnaContext& context,
       const PassMember member =
           stretched
               ? stretch_member(context, family, index, chromosome_length)
-              : PassMember{index, pass_window(context, family,
-                                              family.candidates[index],
-                                              chromosome_length)};
+              : PassMember{index, internal::pass_window(
+                                      context, family, family.candidates[index],
+                                      chromosome_length)};
       if (member.window.high <= member.window.low) {
         result.candidates[index].status =
             DnaPlacementChainStatus::InvalidReference;

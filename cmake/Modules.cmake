@@ -48,6 +48,7 @@ add_library(flashalign_dna STATIC
     csrc/dna/map.cpp
     csrc/dna/seeds.cpp
     csrc/dna/catalogue.cpp
+    csrc/dna/leftover.cpp
     csrc/dna/placement.cpp
     csrc/dna/ownership.cpp
     csrc/dna/ava.cpp

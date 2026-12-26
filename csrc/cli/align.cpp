@@ -831,6 +831,10 @@ std::string resolved_config_text(const AlignOptions& opt,
   }
 
   if (!is_rna) {
+    // lr and lr:hq only (options/options.h leftover_min_words).
+    if (mapping.leftover_min_words > 0)
+      row("dna_vote.leftover_words", i2s(mapping.leftover_min_words),
+          "preset");
     // HiFi only: the chain MAPQ margin rule (dna/dna.h).
     row("dna_chain_mapq.hifi_margin", b2s(mapping.chain_mapq_hifi_margin),
         "builtin");

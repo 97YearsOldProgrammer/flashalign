@@ -129,6 +129,10 @@ inline constexpr int kDnaHiFiOccCeiling = 500;
 inline constexpr int kDnaTileRescueOcc = 4095;
 inline constexpr int kDnaHiFiTileRescueOcc = 1024;
 
+// lr and lr:hq: the fewest leftover words that name a place
+// (DnaLongOptions leftover_min_words); fewer can lie together by chance.
+inline constexpr int kDnaLeftoverMinWords = 4;
+
 // lr and lr:hq: the voters the chain MAPQ's vote floor (dna/dna.h
 // kDnaChainMapqVoteFloor, 40) presumes a query can field, the vote's 128
 // (DnaLongOptions vote_floor_capacity).
@@ -277,6 +281,11 @@ struct DnaLongOptions {
   // syncmers expected on a query of L bases; a query with S >= C is
   // unchanged. The vote cap reads the vote as counted. Not settable.
   int vote_floor_capacity = 0;
+  // lr and lr:hq (dna/leftover.h): this many non-overlapping words that no
+  // candidate explains name a place of their own where they lie together; 0
+  // is off. A piece the vote draws too few seeds from is found by the words
+  // already looked up. Not settable.
+  int leftover_min_words = 0;
   // HiFi only (dna/dna.h): the late inversion probe of a seam or
   // piece runs only where the read's opposite-lane fine seeds in the drop
   // window chain to kDnaInvLocalMinAnchors anchors.

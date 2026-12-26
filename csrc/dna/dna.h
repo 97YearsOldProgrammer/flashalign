@@ -115,6 +115,8 @@ struct ResolvedDnaOptions {
   bool chain_mapq_chain_alt = false;
   // options/options.h vote_floor_capacity.
   int vote_floor_capacity = 0;
+  // options/options.h leftover_min_words.
+  int leftover_min_words = 0;
   // HiFi presets only: a seam's or piece's late inversion probe runs only
   // over a local chain of the read's opposite-lane seeds in its drop window
   // (dna.h).
@@ -699,9 +701,10 @@ DnaPlacementFamily build_dna_placement_family(
     const ChainWindowPeakScratch& reverse_scratch, int frame_begin = 0,
     int frame_length = 0);
 
-// The vote per stretch: appends the family of one stretch, built by
-// build_dna_placement_family from that stretch's peaks of both strands, to
-// the contig's `family`.
+// Appends candidates to the contig's `family`: under the vote per stretch the
+// family of one stretch, built by build_dna_placement_family from that
+// stretch's peaks of both strands; else the places the read's leftover words
+// name (dna/leftover.h).
 void append_stretch_family(DnaPlacementFamily& family,
                            DnaPlacementFamily stretch);
 
@@ -975,6 +978,14 @@ struct HarvestWindow {
 HarvestWindow harvest_window(const DnaContext& context,
                              const VotePeak& peak, int read_length,
                              std::int64_t chromosome_length);
+
+// A candidate's whole-query pass window on its contig, of
+// `chromosome_length`: harvest_window, reaching min(band, max(pad, L / 8))
+// further on both sides. Empty when high <= low.
+HarvestWindow pass_window(const DnaContext& context,
+                          const DnaPlacementFamily& family,
+                          const DnaPlacementCandidate& candidate,
+                          int chromosome_length);
 
 // Whether a pass over `contig` and the lane drops the posting at each seed's
 // own read position: the read's own exact diagonal gives no anchor, so the

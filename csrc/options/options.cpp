@@ -268,7 +268,8 @@ static void set_dna_long_platform_fields(
     // reads mapq_alt on its chain pair, and the vote floor reads the vote
     // against the voters a query of its length can field (options.h
     // chain_mapq_voter_fold, chain_mapq_undrained_nsub, chain_mapq_chain_alt,
-    // vote_floor_capacity).
+    // vote_floor_capacity); and the words no candidate explains name places
+    // (options.h leftover_min_words).
     const bool read_row =
         profile.kind != DnaPresetKind::Asm && !profile.overlap.on;
     mapping.chain_mapq_voter_fold = read_row;
@@ -276,6 +277,7 @@ static void set_dna_long_platform_fields(
     mapping.chain_mapq_chain_alt = read_row;
     mapping.vote_floor_capacity =
         read_row ? lr::kDnaChainMapqVoteFloorVoters : 0;
+    mapping.leftover_min_words = read_row ? lr::kDnaLeftoverMinWords : 0;
     // lr and lr:hq only: minimap2's seed selection (-e), whose seeds the pool
     // gates admit and the vote does not (options.h kOccDist).
     mapping.occ_dist = read_row ? lr::kOccDist : 0;
@@ -456,6 +458,7 @@ static void set_splice_fields(
     mapping.base.chain_mapq_undrained_nsub = false;
     mapping.base.chain_mapq_chain_alt = false;
     mapping.base.vote_floor_capacity = 0;
+    mapping.base.leftover_min_words = 0;
     mapping.base.inversion_probe_local_gate = false;
     mapping.base.dna_pool_gate_occ = 0;
     mapping.base.dna_tile_rescue_occ = 0;
