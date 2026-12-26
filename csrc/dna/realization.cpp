@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -89,6 +90,25 @@ static bool commit_fixed_cigar_geometry(
   return true;
 }
 
+void take_path(AlignResult& record, AlignResult&& redrawn) {
+  record.score = redrawn.score;
+  record.cigar = std::move(redrawn.cigar);
+  // A gap at an end is dropped when the CIGAR is normalized.
+  record.pos = redrawn.pos;
+  record.target_end = redrawn.target_end;
+  record.query_start = redrawn.query_start;
+  record.query_end = redrawn.query_end;
+  record.matches = redrawn.matches;
+  record.mismatches = redrawn.mismatches;
+  record.insertions = redrawn.insertions;
+  record.deletions = redrawn.deletions;
+  record.ambiguities = redrawn.ambiguities;
+  record.edit_distance = redrawn.edit_distance;
+  record.block_len = redrawn.block_len;
+  record.cs = std::move(redrawn.cs);
+  record.md = std::move(redrawn.md);
+}
+
 }  // namespace fa::cpu::lr
 
 /**** family_realization_internal ****/
@@ -99,6 +119,13 @@ namespace fa::cpu::lr::family_internal {
 
 namespace ordered = ::fa::cpu::lr::ordered_anchor;
 
+// One fill, from its first corner.
+struct Fill {
+  int query_begin = 0;
+  int target_begin = 0;
+  ::fa::cpu::output::PackedCigar cigar;
+};
+
 struct BlockPlan {
   int chromosome = -1;
   bool reverse = false;
@@ -107,6 +134,10 @@ struct BlockPlan {
   // The realized interior as packed runs; text is rendered once per record.
   ::fa::cpu::output::PackedCigar interior_cigar;
   int interior_score = 0;
+  // A second path (redraw): the finished first one, whose fills between the
+  // same two corners are not run again, and the fills it runs itself.
+  const BlockPlan* first = nullptr;
+  std::vector<Fill> fills;
   int query_begin_cut = 0;
   int query_end_cut = 0;
   int target_begin_cut = 0;
@@ -132,7 +163,7 @@ struct BlockSplit {
 };
 
 // A realized segment: its oriented query and reference spans, score and
-// CIGAR.
+// CIGAR, the interior between the two extensions.
 struct Unit {
   int chromosome = -1;
   bool reverse = false;
@@ -141,7 +172,9 @@ struct Unit {
   int target_begin = 0;
   int target_end = 0;
   int score = 0;
+  ::fa::cpu::output::PackedCigar left_cigar;
   ::fa::cpu::output::PackedCigar core_cigar;
+  ::fa::cpu::output::PackedCigar right_cigar;
 };
 
 void deduplicate_exact_anchors(std::vector<chaining::Anchor>& anchors);
@@ -153,6 +186,13 @@ bool plan_and_realize_packets(const DnaContext& context,
                               BlockPlan& plan, DnaFamilyFailure& failure,
                               DnaFamilyRealizationOutcome& result,
                               BlockSplit& split);
+
+// `unit`, the finished segment of `plan`, with the chain's second path where
+// the letters fit it better; null where the first stands throughout.
+std::unique_ptr<AlignResult>
+redraw(const DnaContext& context, const DnaFamilyRealizationRequest& request,
+       const ordered::NormalizationControl& normalization,
+       const BlockPlan& plan, Unit unit, DnaFamilyRealizationOutcome& result);
 
 Unit unit_from_block(const BlockPlan& block);
 
@@ -314,34 +354,30 @@ DpScoringParams fill_dp_scoring(const ResolvedDnaOptions& opts) {
   return scoring;
 }
 
-// Restates a fill path's score under the end row, as the kernels score a
-// path: the substitution matrix per aligned base and min(O1 + E1 * L,
-// O2 + E2 * L) per gap run. `query` and `target` are the packet's slices; the
-// path starts at their first bases. Nothing to do when the two rows agree.
-void price_fill_path(const ResolvedDnaOptions& opts,
-                     const std::uint8_t* query, int query_length,
-                     const std::uint8_t* target, int target_length,
-                     realization::RealizationOutcome& outcome) {
-  const DpScoringParams fill = fill_dp_scoring(opts);
+// The same matrix the ksw2 executor uses; the target is the caller's.
+ordered::FillRow fill_row(const ResolvedDnaOptions& opts,
+                          const std::uint8_t* query) {
+  const DpScoringParams scoring = fill_dp_scoring(opts);
+  ordered::FillRow row;
+  row.query = query;
+  ::fa::cpu::ksw2_simple_mat(row.matrix.data(), scoring.match,
+                             scoring.mismatch, scoring.ambi);
+  row.match = scoring.match;
+  row.mismatch = scoring.mismatch;
+  row.gap_open1 = scoring.gap_open1;
+  row.gap_extend1 = scoring.gap_extend1;
+  row.gap_open2 = scoring.gap_open2;
+  row.gap_extend2 = scoring.gap_extend2;
+  return row;
+}
+
+// A path's score under the end row, as the kernels score one: the substitution
+// matrix per aligned base and min(O1 + E1 * L, O2 + E2 * L) per gap run.
+// `query` and `target` are its first bases.
+int path_score(const ResolvedDnaOptions& opts, const std::uint8_t* query,
+               const std::uint8_t* target,
+               const ::fa::cpu::output::PackedCigar& path) {
   const DpScoringParams end = dp_scoring_from_opts(opts);
-  if (fill.match == end.match && fill.mismatch == end.mismatch &&
-      fill.ambi == end.ambi && fill.gap_open1 == end.gap_open1 &&
-      fill.gap_extend1 == end.gap_extend1 &&
-      fill.gap_open2 == end.gap_open2 && fill.gap_extend2 == end.gap_extend2)
-    return;
-  const std::vector<std::uint32_t>& path = outcome.raw.packed_cigar;
-  int query_used = 0;
-  int target_used = 0;
-  for (const std::uint32_t run : path) {
-    const int op = static_cast<int>(run & 0xf);
-    const int length = static_cast<int>(run >> 4);
-    if (op == 0 || op == 1)
-      query_used += length;
-    if (op != 1)
-      target_used += length;
-  }
-  if (query_used > query_length || target_used > target_length)
-    return;
   std::array<std::int8_t, 25> matrix{};
   ::fa::cpu::ksw2_simple_mat(matrix.data(), end.match, end.mismatch, end.ambi);
   const auto gap = [&end](std::int64_t length) {
@@ -369,7 +405,36 @@ void price_fill_path(const ResolvedDnaOptions& opts,
       t += length;
     }
   }
-  outcome.alignment.score = static_cast<int>(score);
+  return static_cast<int>(score);
+}
+
+// Restates a fill path's score under the end row (path_score). `query` and
+// `target` are the packet's slices. Nothing to do when the two rows agree.
+void price_fill_path(const ResolvedDnaOptions& opts,
+                     const std::uint8_t* query, int query_length,
+                     const std::uint8_t* target, int target_length,
+                     realization::RealizationOutcome& outcome) {
+  const DpScoringParams fill = fill_dp_scoring(opts);
+  const DpScoringParams end = dp_scoring_from_opts(opts);
+  if (fill.match == end.match && fill.mismatch == end.mismatch &&
+      fill.ambi == end.ambi && fill.gap_open1 == end.gap_open1 &&
+      fill.gap_extend1 == end.gap_extend1 &&
+      fill.gap_open2 == end.gap_open2 && fill.gap_extend2 == end.gap_extend2)
+    return;
+  const std::vector<std::uint32_t>& path = outcome.raw.packed_cigar;
+  int query_used = 0;
+  int target_used = 0;
+  for (const std::uint32_t run : path) {
+    const int op = static_cast<int>(run & 0xf);
+    const int length = static_cast<int>(run >> 4);
+    if (op == 0 || op == 1)
+      query_used += length;
+    if (op != 1)
+      target_used += length;
+  }
+  if (query_used > query_length || target_used > target_length)
+    return;
+  outcome.alignment.score = path_score(opts, query, target, path);
 }
 
 void add_saturating(std::int64_t value, std::int64_t& total) {
@@ -545,17 +610,7 @@ bool plan_and_realize_packets(const DnaContext& context,
                            ? control.max_gap
                            : std::numeric_limits<int>::max();
   control.max_sw_mat = map_opt.max_sw_mat;
-  // The same matrix the ksw2 executor uses.
-  ordered::FillRow row;
-  row.query = query.data();
-  ::fa::cpu::ksw2_simple_mat(row.matrix.data(), scoring.match,
-                             scoring.mismatch, scoring.ambi);
-  row.match = scoring.match;
-  row.mismatch = scoring.mismatch;
-  row.gap_open1 = scoring.gap_open1;
-  row.gap_extend1 = scoring.gap_extend1;
-  row.gap_open2 = scoring.gap_open2;
-  row.gap_extend2 = scoring.gap_extend2;
+  ordered::FillRow row = fill_row(context.opts, query.data());
   // Every step lies between two anchors. The register pass sees max_gap past
   // them.
   const std::int64_t anchors_begin = plan.path.selected.front().r;
@@ -604,8 +659,24 @@ bool plan_and_realize_packets(const DnaContext& context,
     probe_gate.min_count = kDnaInvLocalMinAnchors;
   }
   // Each step runs once laid out; a Z-drop leaves the rest unplanned.
+  std::size_t seen = 0; // of plan.first's steps
   for (std::size_t s = 0; planner.reach(s);) {
     const ordered::GeometryStep& step = plan.geometry.steps[s];
+    if (plan.first != nullptr && step.query_end <= plan.first->query_end_cut) {
+      const std::vector<ordered::GeometryStep>& known =
+          plan.first->geometry.steps;
+      while (seen < known.size() && known[seen].query_begin < step.query_begin)
+        ++seen;
+      if (seen < known.size() && known[seen].query_begin == step.query_begin &&
+          known[seen].target_begin == step.target_begin &&
+          known[seen].query_end == step.query_end &&
+          known[seen].target_end == step.target_end) {
+        q_cursor = step.query_end;
+        r_cursor = step.target_end;
+        ++s;
+        continue;
+      }
+    }
     const int q_span = step.query_end - step.query_begin;
     const int r_span = step.target_end - step.target_begin;
     // A pure-axis step is materialized by the controller without an executor.
@@ -687,6 +758,9 @@ bool plan_and_realize_packets(const DnaContext& context,
     ::fa::cpu::output::append_packed_cigar(plan.interior_cigar,
                                            outcome.raw.packed_cigar);
     plan.interior_score += outcome.alignment.score;
+    if (plan.first != nullptr)
+      plan.fills.push_back({step.query_begin, step.target_begin,
+                            std::move(outcome.raw.packed_cigar)});
     q_cursor = step.query_end;
     r_cursor = step.target_end;
     ++s;
@@ -697,6 +771,175 @@ bool plan_and_realize_packets(const DnaContext& context,
     return false;
   }
   return true;
+}
+
+// The best chain from `first` to `last` over the words of their place, a gap
+// at its odds (kDnaGapDoublingPoints). The chain that placed the read charges
+// it by its length, which keeps the read in one place but cuts a large gap in
+// pieces where stray words allow it.
+static std::vector<chaining::Anchor>
+second_path(const DnaPlacementChainingResult& placement, int contig,
+            bool reverse, const chaining::Anchor& first,
+            const chaining::Anchor& last) {
+  std::vector<chaining::Anchor> path;
+  for (const DnaChainPool& pool : placement.pools) {
+    if (pool.contig != contig || pool.reverse != reverse)
+      continue;
+    std::vector<chaining::Anchor> box;
+    for (auto at = std::lower_bound(
+             pool.anchors.begin(), pool.anchors.end(), first.r,
+             [](const chaining::Anchor& a, int r) { return a.r < r; });
+         at != pool.anchors.end() && at->r <= last.r; ++at)
+      if (at->q >= first.q && at->q <= last.q)
+        box.push_back(*at);
+    chaining::DenseChainParams params = pool.params;
+    params.gap_doubling = static_cast<float>(kDnaGapDoublingPoints);
+    const chaining::ChainResult laid =
+        chaining::chain_dense_colinear(std::move(box), params);
+    if (!laid.chains.empty())
+      for (const std::int32_t at : laid.chains.front().idx)
+        path.push_back(laid.anchors[static_cast<std::size_t>(at)]);
+    break;
+  }
+  return path;
+}
+
+// The second path runs from the segment's first anchor to its last, or not at
+// all. It is planned as the first, and run only where its fills are not the
+// first's. Then, between two columns both share, the one that loses less
+// against a read that matches throughout stands. The best score would not do:
+// under it a pair of opposite gaps pays for the bases it inserts.
+std::unique_ptr<AlignResult>
+redraw(const DnaContext& context, const DnaFamilyRealizationRequest& request,
+       const ordered::NormalizationControl& normalization,
+       const BlockPlan& plan, Unit unit, DnaFamilyRealizationOutcome& result) {
+  const chaining::Anchor* first =
+      plan.path.selected.data + plan.path.realization_begin;
+  const chaining::Anchor* end =
+      plan.path.selected.data + plan.path.realization_end;
+  if (end - first < 2)
+    return nullptr;
+  std::vector<chaining::Anchor> anchors = second_path(
+      *request.placement, plan.chromosome, plan.reverse, *first, end[-1]);
+  if (anchors.empty() || !exact_anchor_equal(anchors.front(), *first) ||
+      !exact_anchor_equal(anchors.back(), end[-1]) ||
+      std::equal(anchors.begin(), anchors.end(), first, end,
+                 exact_anchor_equal))
+    return nullptr;
+  BlockPlan second;
+  second.chromosome = plan.chromosome;
+  second.reverse = plan.reverse;
+  second.first = &plan;
+  second.path = plan.path;
+  second.path.selected = {anchors.data(), anchors.size()};
+  second.path.realization_begin = 0;
+  second.path.realization_end = anchors.size();
+  second.path.filtered_end = 0;
+  if (!ordered::normalize_for_realization(second.path, normalization))
+    return nullptr;
+  DnaFamilyRealizationOutcome work;
+  BlockSplit split;
+  DnaFamilyFailure failure = DnaFamilyFailure::None;
+  // At a fill that fails it ends; what it has by then counts.
+  plan_and_realize_packets(context, request, second, failure, work, split);
+  result.ksw2_attempts += work.ksw2_attempts;
+  add_saturating(work.estimated_cells, result.estimated_cells);
+
+  // The reference base under each read base of the interior, -1 for none; the
+  // second path's where it ran a fill.
+  const int begin = plan.query_begin_cut;
+  std::vector<int> drawn(static_cast<std::size_t>(plan.query_end_cut - begin),
+                         -1);
+  const int size = static_cast<int>(drawn.size());
+  const auto lay = [&](std::vector<int>& path, int q, int r,
+                       const ::fa::cpu::output::PackedCigar& cigar) {
+    q -= begin;
+    for (const std::uint32_t run : cigar)
+      for (std::uint32_t n = run >> 4; n > 0; --n) {
+        const std::uint32_t op = run & 0xf;
+        if (op != 2 && q >= 0 && q < size)
+          path[static_cast<std::size_t>(q)] = op == 0 ? r : -1;
+        q += op != 2;
+        r += op != 1;
+      }
+  };
+  lay(drawn, begin, plan.target_begin_cut, plan.interior_cigar);
+  std::vector<int> other = drawn;
+  for (const Fill& fill : second.fills)
+    lay(other, fill.query_begin, fill.target_begin, fill.cigar);
+
+  const auto& query =
+      plan.reverse ? *request.reverse_query : *request.forward_query;
+  ordered::FillRow row = fill_row(context.opts, query.data());
+  row.target = dna::reference_window(context, plan.chromosome,
+                                     plan.target_begin_cut, plan.target_end_cut);
+  // Mismatches, and each gap at the register test's price; an inserted base
+  // loses nothing.
+  const auto loss = [&](const std::vector<int>& path, int u, int v) {
+    std::int64_t sum = 0;
+    int last = u;
+    for (int q = u + 1; q <= v; ++q) {
+      const int r = path[static_cast<std::size_t>(q)];
+      if (r < 0)
+        continue;
+      const int deleted = r - path[static_cast<std::size_t>(last)] - 1;
+      if (deleted < 0) // where the second path ended off the first
+        return std::numeric_limits<std::int64_t>::max();
+      sum += ordered::event_cost(q - last - 1, row) +
+             ordered::event_cost(deleted, row) +
+             ordered::ungapped_loss(row, begin + q, begin + q + 1,
+                                    r - (begin + q));
+      last = q;
+    }
+    return sum;
+  };
+  bool changed = false;
+  int shared = -1;
+  for (int q = 0; q < size; ++q) {
+    const auto at = static_cast<std::ptrdiff_t>(q);
+    if (drawn[at] < 0 || drawn[at] != other[at])
+      continue;
+    const auto from = static_cast<std::ptrdiff_t>(shared) + 1;
+    if (from > 0 &&
+        !std::equal(drawn.begin() + from, drawn.begin() + at,
+                    other.begin() + from) &&
+        loss(other, shared, q) < loss(drawn, shared, q)) {
+      std::copy(other.begin() + from, other.begin() + at,
+                drawn.begin() + from);
+      changed = true;
+    }
+    shared = q;
+  }
+  if (!changed)
+    return nullptr;
+
+  ::fa::cpu::output::PackedCigar interior;
+  const auto push = [&interior](int n, std::uint32_t op) {
+    if (n <= 0)
+      return;
+    if (interior.empty() || (interior.back() & 0xf) != op)
+      interior.push_back(op);
+    interior.back() += static_cast<std::uint32_t>(n) << 4;
+  };
+  int next = plan.target_begin_cut;
+  for (const int r : drawn) {
+    if (r < 0) {
+      push(1, 1);
+      continue;
+    }
+    push(r - next, 2);
+    push(1, 0);
+    next = r + 1;
+  }
+  push(plan.target_end_cut - next, 2);
+  unit.score += path_score(context.opts, query.data() + begin,
+                           row.target.ptr(plan.target_begin_cut), interior) -
+                plan.interior_score;
+  unit.core_cigar = std::move(interior);
+  auto redrawn = std::make_unique<AlignResult>();
+  if (!validate_and_commit_unit(context, request, unit, *redrawn))
+    return nullptr;
+  return redrawn;
 }
 
 Unit unit_from_block(const BlockPlan& block) {
@@ -769,8 +1012,7 @@ bool extend_unit_terminals(const DnaContext& context,
         outcome.alignment.ref_offset == 0 &&
         outcome.alignment.ref_consumed >= 0 &&
         outcome.alignment.ref_consumed <= r_span) {
-      ::fa::cpu::output::prepend_packed_cigar(unit.core_cigar,
-                                              outcome.raw.packed_cigar);
+      unit.left_cigar = outcome.raw.packed_cigar;
       unit.oriented_begin = terminals.first_adjusted.query - q_used;
       unit.target_begin =
           terminals.first_adjusted.target - outcome.alignment.ref_consumed;
@@ -808,8 +1050,7 @@ bool extend_unit_terminals(const DnaContext& context,
         outcome.alignment.ref_offset == 0 &&
         outcome.alignment.ref_consumed >= 0 &&
         outcome.alignment.ref_consumed <= r_span) {
-      ::fa::cpu::output::append_packed_cigar(unit.core_cigar,
-                                             outcome.raw.packed_cigar);
+      unit.right_cigar = outcome.raw.packed_cigar;
       unit.oriented_end = terminals.last_adjusted.query + q_used;
       unit.target_end =
           terminals.last_adjusted.target + outcome.alignment.ref_consumed;
@@ -834,13 +1075,16 @@ bool validate_and_commit_unit(const DnaContext& context,
   // mm_fix_cigar first: indels left-aligned, a leading I or D dropped. The
   // score stays the realized one. The window shares the thread's buffer with
   // the replay's below, which is taken over the unit's span once it has moved.
+  ::fa::cpu::output::PackedCigar cigar = unit.left_cigar;
+  ::fa::cpu::output::append_packed_cigar(cigar, unit.core_cigar);
+  ::fa::cpu::output::append_packed_cigar(cigar, unit.right_cigar);
   {
     const ::fa::cpu::engine::ReferenceWindow span = dna::reference_window(
         context, unit.chromosome, unit.target_begin, unit.target_end);
     int query_shift = 0;
     int reference_shift = 0;
     if (!::fa::cpu::output::normalize_cigar(
-            unit.core_cigar, query.data() + unit.oriented_begin,
+            cigar, query.data() + unit.oriented_begin,
             span.ptr(unit.target_begin),
             unit.oriented_end - unit.oriented_begin,
             unit.target_end - unit.target_begin, false, unit.oriented_begin,
@@ -857,7 +1101,7 @@ bool validate_and_commit_unit(const DnaContext& context,
   // The one text render of the record's CIGAR.
   const std::string clipped =
       ::fa::cpu::output::clipped_reference_oriented_cigar(
-          ::fa::cpu::output::packed_cigar_text(unit.core_cigar),
+          ::fa::cpu::output::packed_cigar_text(cigar),
           request.family->read_length, forward_begin, forward_end,
           unit.reverse);
   if (clipped.empty())
@@ -1177,6 +1421,8 @@ struct Record {
   // none.
   int rival = -1;
   int dp_max2_rival = -1;
+  // The record along the second path, null where the first stands.
+  std::unique_ptr<AlignResult> redrawn;
 };
 
 bool identical_chains(const Chain& a, const Chain& b) {
@@ -1802,10 +2048,16 @@ DnaRegionOutcome realize_dna_regions(
         const ordered::TerminalWindowControl caps = nearby.caps(
             r, chain.anchors.size() - current.path.selected.size(), min_cnt);
         AlignResult alignment;
+        std::unique_ptr<AlignResult> redrawn;
         if (!family_internal::extend_unit_terminals(context, request, current,
                                                     unit, result, caps)) {
           refuse(DnaFamilyFailure::TerminalRefused);
-        } else if (!family_internal::validate_and_commit_unit(
+        } else if (redrawn = context.opts.second_path && region.owner
+                                 ? family_internal::redraw(
+                                       context, request, normalization, current,
+                                       unit, result)
+                                 : nullptr;
+                   !family_internal::validate_and_commit_unit(
                        context, request, unit, alignment)) {
           refuse(DnaFamilyFailure::FamilyValidation);
         } else {
@@ -1835,6 +2087,7 @@ DnaRegionOutcome realize_dna_regions(
           record.n_sub = region.n_sub;
           record.pool_subsc = region.pool_subsc;
           record.pool_n_sub = region.pool_n_sub;
+          record.redrawn = std::move(redrawn);
           records.push_back(std::move(record));
           committed = true;
         }
@@ -1978,6 +2231,7 @@ DnaRegionOutcome realize_dna_regions(
       output.supplementary_candidates.push_back(candidate);
     }
     out.prices.push_back(price);
+    out.redrawn.push_back(std::move(record.redrawn));
   }
   output.primary_part = -1;
   result.failure = DnaFamilyFailure::None;

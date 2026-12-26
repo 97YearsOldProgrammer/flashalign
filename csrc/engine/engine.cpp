@@ -646,6 +646,8 @@ void LongReadEngine::bind_dual_order() {
   dctx.opts.vote_floor_capacity = mapping.vote_floor_capacity;
   dctx.opts.leftover_min_words = mapping.leftover_min_words;
   dctx.opts.flank_min_points = mapping.flank_min_points;
+  dctx.opts.second_path =
+      cfg_.common.enable_full_read_cigar && mapping.second_path;
   dctx.opts.inversion_probe_local_gate = mapping.inversion_probe_local_gate;
   dctx.opts.secondary_max = mapping.secondary_max;
   dctx.opts.chain_syncmer_s = cfg_.index.syncmer_s;

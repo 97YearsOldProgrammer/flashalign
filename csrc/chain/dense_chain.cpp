@@ -150,6 +150,21 @@ struct DirectPrices {
   int correction(int64_t) const { return 1 - scale; }
 };
 
+// DenseChainParams::gap_doubling. A logarithm grows ever slower, so the
+// searches' linear bound on it is 0.
+struct DoublingPrices {
+  static constexpr int slope = 0;
+  float points;
+
+  int cost(int64_t d) const {
+    return d == 0 ? 0
+                  : static_cast<int>(points *
+                                     mg_log2(static_cast<float>(d + 1)));
+  }
+  int lower(int64_t d) const { return cost(d); }
+  int correction(int64_t d) const { return scale * cost(d); }
+};
+
 // Both ordinary reaches constrain dq. Only a positive link cap also
 // constrains dr. Express them as inclusive lower bounds on source ends.
 template <bool capped> struct Reach {
@@ -684,7 +699,9 @@ DenseRunResult dense_run_chain(const std::vector<DenseRun>& runs,
       solve(prices, dense_search::Reach<false>::offsets(params));
   };
   static const dense_search::TabulatedPrices table;
-  if (params.span == table.span && params.bw <= table.limit && table.valid)
+  if (params.gap_doubling > 0.0f)
+    dispatch(dense_search::DoublingPrices{params.gap_doubling});
+  else if (params.span == table.span && params.bw <= table.limit && table.valid)
     dispatch(table);
   else
     dispatch(

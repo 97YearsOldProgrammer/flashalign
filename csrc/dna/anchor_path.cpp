@@ -348,12 +348,6 @@ std::int64_t gap_cost(std::int64_t n, const FillRow& row) {
                   row.gap_open2 + row.gap_extend2 * n);
 }
 
-// The price of a diagonal change of n: a gap's, at most four mismatches'.
-std::int64_t event_cost(std::int64_t n, const FillRow& row) {
-  return std::min<std::int64_t>(gap_cost(std::abs(n), row),
-                                4 * (row.match + row.mismatch));
-}
-
 // The longest gap that costs no more than `x`, or `limit`.
 int gap_reach(std::int64_t x, std::int64_t limit, const FillRow& row) {
   std::int64_t reach = 0;
@@ -366,11 +360,15 @@ int gap_reach(std::int64_t x, std::int64_t limit, const FillRow& row) {
   return static_cast<int>(std::min(reach, limit));
 }
 
-// What query bases [begin, end) lose against matching all, laid ungapped on
-// diagonal `d`; it stops past `limit`.
-std::int64_t
-ungapped_loss(const FillRow& row, int begin, int end, int d,
-              std::int64_t limit = std::numeric_limits<std::int64_t>::max()) {
+} // namespace
+
+std::int64_t event_cost(std::int64_t n, const FillRow& row) {
+  return std::min<std::int64_t>(gap_cost(std::abs(n), row),
+                                4 * (row.match + row.mismatch));
+}
+
+std::int64_t ungapped_loss(const FillRow& row, int begin, int end, int d,
+                           std::int64_t limit) {
   std::int64_t loss = 0;
   for (std::int64_t q = begin; q < end && loss <= limit; ++q) {
     const int x = std::min<int>(row.query[q], 4);
@@ -379,6 +377,8 @@ ungapped_loss(const FillRow& row, int begin, int end, int d,
   }
   return loss;
 }
+
+namespace {
 
 // The run of retained anchors first..last on one diagonal. `gaps`, when given,
 // gets every gap, from the run's first center.

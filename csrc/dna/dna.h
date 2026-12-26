@@ -21,6 +21,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -119,6 +121,8 @@ struct ResolvedDnaOptions {
   int leftover_min_words = 0;
   // options/options.h flank_min_points.
   int flank_min_points = 0;
+  // options/options.h second_path; set with a CIGAR only.
+  bool second_path = false;
   // HiFi presets only: a seam's or piece's late inversion probe runs only
   // over a local chain of the read's opposite-lane seeds in its drop window
   // (dna.h).
@@ -920,9 +924,20 @@ struct DnaKeptSelection {
   bool joined = false;
 };
 
+// The words of one contig and strand, ascending in (r, q), and what they were
+// chained with.
+struct DnaChainPool {
+  int contig = -1;
+  bool reverse = false;
+  std::vector<chaining::Anchor> anchors;
+  chaining::DenseChainParams params{0};
+};
+
 struct DnaPlacementChainingResult {
   DnaPlacementFamily family;
   std::vector<DnaPlacementCandidateChain> candidates;
+  // Under opts.second_path, every pool chained.
+  std::vector<DnaChainPool> pools;
   // The MAPQ's cross-locus rivals; empty when none is worth chaining.
   std::vector<DnaRivalExactChain> rival_exact;
   // The read's seed density when realization gates the late inversion probe
@@ -1456,6 +1471,15 @@ struct FillRow {
   int gap_open2 = 0;
   int gap_extend2 = 0;
 };
+
+// The price of a diagonal change of n: a gap's, at most four mismatches'.
+std::int64_t event_cost(std::int64_t n, const FillRow& row);
+
+// What query bases [begin, end) lose against matching all, laid ungapped on
+// diagonal `d`; it stops past `limit`.
+std::int64_t
+ungapped_loss(const FillRow& row, int begin, int end, int d,
+              std::int64_t limit = std::numeric_limits<std::int64_t>::max());
 
 // Plans the verified geometry of one normalized block, left to right:
 //   1. interior anchors flagged ANCHOR_IGNORE are skipped, as in minimap2; the
@@ -2200,6 +2224,9 @@ struct DnaRegionOutcome {
   // unit_count the records before the filter.
   DnaFamilyRealizationOutcome family;
   std::vector<DnaRegionPrice> prices;
+  // Parallel to prices: the record along the chain's second path, or null
+  // (opts.second_path). Order and MAPQ are the first path's.
+  std::vector<std::unique_ptr<AlignResult>> redrawn;
   // Every realized secondary.
   std::vector<DnaRealizedRival> rivals;
   bool floored = false;
@@ -2207,6 +2234,9 @@ struct DnaRegionOutcome {
 
 DnaRegionOutcome realize_dna_regions(const DnaContext& context,
                                      const DnaFamilyRealizationRequest& request);
+
+// Gives `record` the path of `redrawn`, the same place drawn another way.
+void take_path(AlignResult& record, AlignResult&& redrawn);
 
 // The attached chains of placement.kept_selection that the -c lane's
 // selection keeps (realization.cpp retain_regions), as item indices in the

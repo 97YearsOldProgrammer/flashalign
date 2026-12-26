@@ -614,15 +614,19 @@ chaining::ChainResult chain_two_pass(const DnaContext& context,
   return chaining::chain_dense_colinear(std::move(survivors), params);
 }
 
+// What a whole-query pass chains its pool with.
+chaining::DenseChainParams pool_chain_params(const DnaContext& context,
+                                             const DnaPlacementFamily& family) {
+  return dna_dense_chain_params(
+      dna_candidate_chain_params(context, internal::pass_diagonal_band(context),
+                                 family.seed_length),
+      family.seed_length, context.opts.dna_dense_diag_min_runs);
+}
+
 chaining::ChainResult chain_pool(const DnaContext& context,
-                                 const DnaPlacementFamily& family,
+                                 const chaining::DenseChainParams& params,
                                  std::vector<chaining::Anchor> anchors) {
   internal::sort_unique_pool_anchors(anchors);
-  const chaining::ColinearChainParams chain_params =
-      dna_candidate_chain_params(context, internal::pass_diagonal_band(context),
-                                 family.seed_length);
-  const chaining::DenseChainParams params = dna_dense_chain_params(
-      chain_params, family.seed_length, context.opts.dna_dense_diag_min_runs);
   if (context.opts.chain_two_pass)
     return chain_two_pass(context, std::move(anchors), params);
   return chaining::chain_dense_colinear(std::move(anchors), params);
@@ -715,8 +719,9 @@ void chain_pooled_groups(const DnaContext& context,
       for (const PassMember& member : windowed) chainless(member.index);
       continue;
     }
-    const chaining::ChainResult chained =
-        chain_pool(context, family, std::move(anchors));
+    const chaining::DenseChainParams params = pool_chain_params(context, family);
+    chaining::ChainResult chained =
+        chain_pool(context, params, std::move(anchors));
     const chaining::ChainPartition partition =
         chaining::partition_chains(chained, ::fa::cpu::split::kHalfFloor);
 
@@ -800,6 +805,9 @@ void chain_pooled_groups(const DnaContext& context,
       }
       record.status = DnaPlacementChainStatus::Accepted;
     }
+    if (context.opts.second_path)
+      result.pools.push_back(
+          {lead.chr, reverse, std::move(chained.anchors), params});
   }
 }
 

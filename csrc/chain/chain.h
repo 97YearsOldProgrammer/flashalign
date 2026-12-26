@@ -280,6 +280,9 @@ struct DenseChainParams {
   int32_t min_sc = 1;
   int32_t min_cnt = 1;
   float chn_pen_gap = 0.168f;
+  // Above 0, what a change of diagonal costs instead: these points for each
+  // doubling of its length.
+  float gap_doubling = 0.0f;
   // Switch from signed jumps to coordinate partitions at this many
   // collapsed runs per target and strand.
   int32_t diag_min_runs;

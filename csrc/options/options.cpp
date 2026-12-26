@@ -278,9 +278,10 @@ static void set_dna_long_platform_fields(
     mapping.vote_floor_capacity =
         read_row ? lr::kDnaChainMapqVoteFloorVoters : 0;
     mapping.leftover_min_words = read_row ? lr::kDnaLeftoverMinWords : 0;
-    // lr and lr:hq only: a large gap stays inside one record (options.h
-    // flank_min_points).
+    // lr and lr:hq only: a large gap stays inside one record and is drawn
+    // along two paths (options.h flank_min_points, second_path).
     mapping.flank_min_points = read_row ? lr::kDnaFlankMinPoints : 0;
+    mapping.second_path = read_row;
     // lr and lr:hq only: minimap2's seed selection (-e), whose seeds the pool
     // gates admit and the vote does not (options.h kOccDist).
     mapping.occ_dist = read_row ? lr::kOccDist : 0;
@@ -463,6 +464,7 @@ static void set_splice_fields(
     mapping.base.vote_floor_capacity = 0;
     mapping.base.leftover_min_words = 0;
     mapping.base.flank_min_points = 0;
+    mapping.base.second_path = false;
     mapping.base.inversion_probe_local_gate = false;
     mapping.base.dna_pool_gate_occ = 0;
     mapping.base.dna_tile_rescue_occ = 0;

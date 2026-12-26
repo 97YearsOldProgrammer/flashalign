@@ -21,6 +21,7 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -763,6 +764,7 @@ AlignResult map_read(const DnaContext& base_dctx,
   // the MAPQ reads for each primary.
   std::vector<DnaRegionPrice> region_prices;
   std::vector<DnaRealizedRival> region_rivals;
+  std::vector<std::unique_ptr<AlignResult>> region_redrawn;
   if (dctx.opts.enable_full_read_cigar) {
     const std::vector<uint8_t>& reverse_query = ensure_rc_enc();
     DnaFamilyRealizationRequest request;
@@ -777,6 +779,7 @@ AlignResult map_read(const DnaContext& base_dctx,
     realized.read_len = read_len;
     region_prices = std::move(regions.prices);
     region_rivals = std::move(regions.rivals);
+    region_redrawn = std::move(regions.redrawn);
     if (!realized.mapped()) {
       if (regions.floored)
         demote_unmapped(realized);
@@ -804,6 +807,12 @@ AlignResult map_read(const DnaContext& base_dctx,
     if (dctx.opts.enable_full_read_cigar) {
       price_dna_regions(dctx, placement_family, placement_chaining,
                         region_prices, region_rivals, read_len, realized);
+      // Place, order and MAPQ are final; the second paths may now show.
+      for (std::size_t i = 0; i < region_redrawn.size(); ++i)
+        if (region_redrawn[i] != nullptr)
+          take_path(i == 0 ? static_cast<AlignResult&>(realized)
+                           : realized.supplementary[i - 1],
+                    std::move(*region_redrawn[i]));
     } else if (realized.mapped()) {
       // Map-only joins the block records that pass the bridge test, so the
       // MAPQ below scores a joined record on its owner's chain.

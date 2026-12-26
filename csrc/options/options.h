@@ -299,6 +299,10 @@ struct DnaLongOptions {
   // trim (dna/anchor_path.cpp normalize_for_realization). 0 is off. Not
   // settable.
   int flank_min_points = 0;
+  // lr and lr:hq with a CIGAR: a placed record is drawn along two paths of
+  // the chain, and the one its letters fit better stands (dna/realization.cpp
+  // redraw). Not settable.
+  bool second_path = false;
   // HiFi only (dna/dna.h): the late inversion probe of a seam or
   // piece runs only where the read's opposite-lane fine seeds in the drop
   // window chain to kDnaInvLocalMinAnchors anchors.

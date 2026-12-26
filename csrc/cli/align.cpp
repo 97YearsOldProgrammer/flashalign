@@ -832,12 +832,14 @@ std::string resolved_config_text(const AlignOptions& opt,
 
   if (!is_rna) {
     // lr and lr:hq only (options/options.h leftover_min_words,
-    // flank_min_points).
+    // flank_min_points, second_path).
     if (mapping.leftover_min_words > 0)
       row("dna_vote.leftover_words", i2s(mapping.leftover_min_words),
           "preset");
     if (mapping.flank_min_points > 0)
       row("dna_chain.flank_points", i2s(mapping.flank_min_points), "preset");
+    if (mapping.second_path)
+      row("dna_chain.second_path", b2s(mapping.second_path), "preset");
     // HiFi only: the chain MAPQ margin rule (dna/dna.h).
     row("dna_chain_mapq.hifi_margin", b2s(mapping.chain_mapq_hifi_margin),
         "builtin");
